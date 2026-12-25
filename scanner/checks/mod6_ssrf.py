@@ -34,6 +34,59 @@ REJECTION_INDICATORS = (
 )
 
 
+BASELINE_SSRF_URL = "http://brahmastra-ssrf-baseline.invalid/"
+_ERROR_STATUS_VALUES = frozenset(
+    {"error", "fail", "failed", "denied", "rejected", "invalid", "blocked", "forbidden"}
+)
+_FETCHED_DATA_KEYS = frozenset({"data", "body", "content", "result", "html", "text", "response"})
+_META_ONLY_KEYS = frozenset({"ok", "success", "status", "error", "errors", "message", "detail", "reason", "code"})
+
+
+def _is_structural_rejection(resp) -> bool:
+    """Detect structured JSON error/rejection envelopes regardless of wording."""
+    if resp.status_code != 200:
+        return True
+    try:
+        parsed = resp.json()
+    except Exception:
+        parsed = None
+
+    if isinstance(parsed, dict):
+        if parsed.get("ok") is False or parsed.get("success") is False:
+            return True
+        status_val = str(parsed.get("status", "")).strip().lower()
+        if status_val in _ERROR_STATUS_VALUES:
+            return True
+        if parsed.get("error") and not any(parsed.get(k) for k in _FETCHED_DATA_KEYS):
+            return True
+        if isinstance(parsed.get("errors"), list) and parsed["errors"] and not any(
+            parsed.get(k) for k in _FETCHED_DATA_KEYS
+        ):
+            return True
+        # Envelope with only status/reason/detail keys (no fetched payload fields)
+        keys = set(parsed.keys())
+        if keys and keys.issubset(_META_ONLY_KEYS):
+            return True
+
+    body_l = resp.text.lower()
+    if any(rej in body_l for rej in REJECTION_INDICATORS):
+        return True
+    return False
+
+
+def _matches_baseline_template(baseline_text: str, probe_text: str, probe_url: str) -> bool:
+    """Return True if probe_text is the same rejection/echo template as baseline_text."""
+    if not baseline_text:
+        return False
+    base_host = "brahmastra-ssrf-baseline.invalid"
+    from urllib.parse import urlparse
+
+    probe_host = urlparse(probe_url).hostname or probe_url
+    norm_base = baseline_text.replace(BASELINE_SSRF_URL, "<URL>").replace(base_host, "<HOST>").strip()
+    norm_probe = probe_text.replace(probe_url, "<URL>").replace(probe_host, "<HOST>").strip()
+    return bool(norm_base) and norm_base == norm_probe
+
+
 class SsrfCheck(BaseCheck):
     name = "ssrf_check"
     module = "Module 6"
@@ -65,6 +118,16 @@ class SsrfCheck(BaseCheck):
                         targets.append(pair)
 
         for url, param_name in targets[:10]:
+            # Fetch a harmless .invalid baseline to recognize echoed rejection templates
+            baseline_text = ""
+            try:
+                base_resp = await client.get(url, params={param_name: BASELINE_SSRF_URL}, headers=hdr)
+                if base_resp.status_code == 404:
+                    continue
+                baseline_text = base_resp.text
+            except Exception:
+                baseline_text = ""
+
             probes = list(base_probes)
             oob_token = None
             if ctx.oob_server is not None:
@@ -80,21 +143,14 @@ class SsrfCheck(BaseCheck):
                 is_oob_probe = bool(oob_token and probe_url.endswith(f"/{oob_token}"))
                 oob_hit = bool(is_oob_probe and ctx.oob_server and ctx.oob_server.was_hit(oob_token))
 
-                # Ignore explicit rejection/error messages that merely echo the probed URL/IP
+                # Ignore structural rejection envelopes and echoed baseline templates
                 if not oob_hit:
-                    if resp.status_code != 200:
+                    if _is_structural_rejection(resp):
                         continue
-                    if any(rej in body_l for rej in REJECTION_INDICATORS):
+                    if _matches_baseline_template(baseline_text, resp.text, probe_url):
                         continue
                     if not any(ind in body_l for ind in indicators):
                         continue
-                    # Avoid flagging if the JSON response is strictly an error envelope
-                    try:
-                        parsed = resp.json()
-                        if isinstance(parsed, dict) and parsed.get("error") and not parsed.get("data"):
-                            continue
-                    except Exception:
-                        pass
 
                 findings.append(
                     make_finding(

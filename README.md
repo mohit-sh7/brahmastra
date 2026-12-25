@@ -13,7 +13,7 @@
 
 - **Sample report:** [`examples/sample_report.md`](examples/sample_report.md) · [`examples/sample_report.json`](examples/sample_report.json)
 - **Docker demo:** `docker compose up --build` (runs [`demo/vulnerable_app.py`](demo/vulnerable_app.py) + Brahmastra)
-- **Benchmarks:** [`benchmarks/README.md`](benchmarks/README.md) (reproducible Juice Shop / DVWA vs OWASP ZAP harness)
+- **Benchmarks:** [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) (hand-verified BOLA/Web lab: **8/10 hits, 3/3 confirmed IDOR/BOLA, 2/10 misses, 0/3 decoy FPs**; live Juice Shop / DVWA vs ZAP commands in [`benchmarks/README.md`](benchmarks/README.md))
 - **License:** [MIT](LICENSE) · **CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
 
 ---

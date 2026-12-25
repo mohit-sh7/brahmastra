@@ -51,7 +51,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--crud-create-url", help="Staging POST endpoint for synthetic CRUD IDOR matrix (Module 4).")
     p.add_argument("--cart-url", help="Staging cart endpoint for active negative-quantity test (Module 9).")
     p.add_argument("--coupon-url", help="Staging coupon endpoint for active duplicate-coupon test (Module 9).")
-    p.add_argument("--oob", action="store_true", help="Start self-hosted local OOB canary server for blind SSRF verification.")
+    p.add_argument("--oob", action="store_true", help="Start self-hosted OOB canary server for blind SSRF verification.")
+    p.add_argument("--oob-host", default="127.0.0.1", help="Bind host for OOB canary server (default 127.0.0.1; use 0.0.0.0 to expose).")
+    p.add_argument("--oob-port", type=int, default=0, help="Bind port for OOB canary server (default 0 for ephemeral).")
+    p.add_argument("--oob-public-url", help="External reachable callback base URL for OOB server behind NAT/proxy/tunnel.")
+    p.add_argument("--allow-custom-plugins", action="store_true", help="Allow loading unrecognized .py check modules in scanner/checks/.")
     p.add_argument("--scan-git-history", action="store_true", help="Scan recent git commit history for high-entropy secrets (Module 2).")
     p.add_argument("--login-creds-a", help="Test Account A credentials as `user:pass` or `env:VAR_NAME`.")
     p.add_argument("--login-creds-b", help="Test Account B credentials as `user:pass` or `env:VAR_NAME`.")
@@ -81,11 +85,22 @@ def _parse_creds(raw: str | None) -> tuple[str, str] | None:
         return None
     import os
 
-    value = os.environ.get(raw[4:], "") if raw.startswith("env:") else raw
+    if raw.startswith("env:"):
+        var_name = raw[4:].strip()
+        if not var_name:
+            raise ValueError("Invalid credential reference 'env:': missing variable name.")
+        if var_name not in os.environ or not os.environ[var_name].strip():
+            raise ValueError(f"Environment variable '{var_name}' referenced by 'env:{var_name}' is not set or empty.")
+        value = os.environ[var_name]
+    else:
+        value = raw
+
     if ":" not in value:
-        return None
+        raise ValueError(f"Credentials must be in 'username:password' format (got malformed value for '{raw}').")
     u, pw = value.split(":", 1)
-    return (u, pw) if u else None
+    if not u:
+        raise ValueError(f"Credentials missing username in '{raw}'.")
+    return (u, pw)
 
 
 def load_toml_config(path: str | Path) -> dict:
@@ -111,6 +126,15 @@ async def run_cli(args: argparse.Namespace) -> int:
         print("Error: live-target scanning requires --confirm-ownership.", file=sys.stderr)
         return 2
 
+    try:
+        creds_a = _parse_creds(getattr(args, "login_creds_a", None))
+        creds_b = _parse_creds(getattr(args, "login_creds_b", None))
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    allow_custom = bool(getattr(args, "allow_custom_plugins", False) or cfg.get("allow_custom_plugins", False))
+
     ctx = ScanContext(
         target_url=url,
         source_path=Path(source) if source else None,
@@ -119,8 +143,8 @@ async def run_cli(args: argparse.Namespace) -> int:
         session_cookie_b=args.session_cookie_b,
         bearer_token=args.bearer_token,
         bearer_token_b=args.bearer_token_b,
-        login_creds_a=_parse_creds(getattr(args, "login_creds_a", None)),
-        login_creds_b=_parse_creds(getattr(args, "login_creds_b", None)),
+        login_creds_a=creds_a,
+        login_creds_b=creds_b,
         object_urls=args.object_url or list(cfg.get("object_urls", [])),
         admin_urls=args.admin_url or list(cfg.get("admin_urls", [])),
         logout_url=args.logout_url or cfg.get("logout_url"),
@@ -142,6 +166,10 @@ async def run_cli(args: argparse.Namespace) -> int:
         cart_url=args.cart_url or cfg.get("cart_url"),
         coupon_url=args.coupon_url or cfg.get("coupon_url"),
         oob_enabled=args.oob or bool(cfg.get("oob", False)),
+        oob_host=getattr(args, "oob_host", None) or cfg.get("oob_host", "127.0.0.1"),
+        oob_port=int(getattr(args, "oob_port", 0) or cfg.get("oob_port", 0)),
+        oob_public_url=getattr(args, "oob_public_url", None) or cfg.get("oob_public_url"),
+        allow_custom_plugins=allow_custom,
         scan_git_history=args.scan_git_history or bool(cfg.get("scan_git_history", False)),
         ai_config_path=args.ai_config or cfg.get("ai_config"),
         rules_file=getattr(args, "rules_file", None) or cfg.get("rules_file"),
@@ -153,7 +181,7 @@ async def run_cli(args: argparse.Namespace) -> int:
         verify_tls=not args.insecure,
     )
 
-    engine = ScanEngine()
+    engine = ScanEngine(allow_custom_plugins=allow_custom)
     result = await engine.run(ctx)
 
     diff = None

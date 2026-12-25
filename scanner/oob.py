@@ -10,9 +10,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 class OobCanaryServer:
     """Lightweight ephemeral local HTTP server that records incoming canary hits."""
 
-    def __init__(self, host: str = "127.0.0.1", port: int = 0) -> None:
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        public_url: str | None = None,
+    ) -> None:
         self.host = host
         self.port = port
+        self.public_url = public_url.rstrip("/") if public_url else None
         self._hits: dict[str, dict[str, str]] = {}
         self._lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
@@ -47,7 +53,10 @@ class OobCanaryServer:
 
     @property
     def base_url(self) -> str:
-        return f"http://{self.host}:{self.port}"
+        if self.public_url:
+            return self.public_url
+        display_host = "127.0.0.1" if self.host in ("0.0.0.0", "::") else self.host
+        return f"http://{display_host}:{self.port}"
 
     def mint_canary_url(self, label: str = "probe") -> tuple[str, str]:
         token = f"{label}-{uuid.uuid4().hex[:12]}"

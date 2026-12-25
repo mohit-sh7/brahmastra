@@ -170,19 +170,32 @@ class ApiSecurityCheck(BaseCheck):
             json_body={"display_name": "brahmastra_test", "role": "admin"},
             headers=hdr,
         )
-        if ma_resp.status_code in (200, 201) and '"role"' in ma_resp.text and '"admin"' in ma_resp.text:
-            findings.append(
-                make_finding(
-                    check_id="M5-MASS-001",
-                    title="Potential mass assignment (unexpected `role` field accepted)",
-                    module=self.module,
-                    target=profile_url,
-                    standard_key="mass_assignment",
-                    description="Endpoint echoed `" + '"role":"admin"' + "` after accepting an unexpected privileged property.",
-                    evidence=ma_resp.text[:160],
-                    remediation="Use strict DTO/schema allowlists and reject or ignore non-user-editable fields.",
+        if ma_resp.status_code in (200, 201):
+            from ..models import extract_nested
+
+            ma_confirmed = False
+            try:
+                ma_json = ma_resp.json()
+                if isinstance(ma_json, dict) and not ma_json.get("error"):
+                    role_val = extract_nested(ma_json, ("role",))
+                    if isinstance(role_val, str) and role_val.strip().lower() == "admin":
+                        ma_confirmed = True
+            except Exception:
+                ma_confirmed = False
+
+            if ma_confirmed:
+                findings.append(
+                    make_finding(
+                        check_id="M5-MASS-001",
+                        title="Potential mass assignment (unexpected `role` field accepted)",
+                        module=self.module,
+                        target=profile_url,
+                        standard_key="mass_assignment",
+                        description="Endpoint returned JSON with `role == \"admin\"` after accepting an unexpected privileged property.",
+                        evidence=ma_resp.text[:160],
+                        remediation="Use strict DTO/schema allowlists and reject or ignore non-user-editable fields.",
+                    )
                 )
-            )
 
         # 4. JWT static inspection + alg:none acceptance probe
         for label, tok in (("A", ctx.bearer_token), ("B", ctx.bearer_token_b)):

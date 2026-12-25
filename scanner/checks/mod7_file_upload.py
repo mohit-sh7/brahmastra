@@ -66,28 +66,56 @@ class FileUploadSecurityCheck(BaseCheck):
                 )
                 # Active lifecycle verification: fetch uploaded marker & verify safe headers, then delete
                 if ctx.active_mode:
+                    from ..models import extract_nested
+
                     try:
                         data = resp.json()
-                        file_url = data.get("url") or data.get("location")
+                        file_url = extract_nested(data, ("url", "location", "file_url", "download_url", "path"))
+                        if not file_url:
+                            file_id = extract_nested(data, ("id", "file_id"))
+                            if file_id is not None:
+                                file_url = f"{upload_url.rstrip('/')}/{file_id}"
                         if isinstance(file_url, str) and file_url.startswith(("http://", "https://", "/")):
                             abs_url = file_url if file_url.startswith("http") else f"{base}{file_url}"
-                            fetch_r = await client.get(abs_url, headers=hdr)
-                            disp = fetch_r.header("content-disposition").lower()
-                            if fetch_r.status_code == 200 and "attachment" not in disp:
-                                findings.append(
-                                    make_finding(
-                                        check_id="M7-UP-INLINE-SERVE",
-                                        title=f"Uploaded file served inline without Content-Disposition: attachment ({fname})",
-                                        module=self.module,
-                                        target=abs_url,
-                                        standard_key="file_upload_validation",
-                                        description="Uploaded test artifact was retrievable without `Content-Disposition: attachment`.",
-                                        evidence=f"Content-Type={fetch_r.header('content-type')}, Content-Disposition={disp or '<missing>'}",
-                                        remediation="Serve user uploads with `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`.",
+                            done = {"cleaned": False}
+
+                            async def _cleanup_upload(
+                                active_client: SafeAsyncClient = client,
+                                target_url: str = abs_url,
+                                state: dict[str, bool] = done,
+                            ) -> None:
+                                if not state["cleaned"]:
+                                    state["cleaned"] = True
+                                    await active_client.request("DELETE", target_url, headers=hdr)
+
+                            ctx.cleanup_callbacks.append(_cleanup_upload)
+                            try:
+                                fetch_r = await client.get(abs_url, headers=hdr)
+                                disp = fetch_r.header("content-disposition").lower()
+                                if fetch_r.status_code == 200 and "attachment" not in disp:
+                                    findings.append(
+                                        make_finding(
+                                            check_id="M7-UP-INLINE-SERVE",
+                                            title=f"Uploaded file served inline without Content-Disposition: attachment ({fname})",
+                                            module=self.module,
+                                            target=abs_url,
+                                            standard_key="file_upload_validation",
+                                            description="Uploaded test artifact was retrievable without `Content-Disposition: attachment`.",
+                                            evidence=f"Content-Type={fetch_r.header('content-type')}, Content-Disposition={disp or '<missing>'}",
+                                            remediation="Serve user uploads with `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`.",
+                                        )
                                     )
-                                )
-                            await client.request("DELETE", abs_url, headers=hdr)
-                    except Exception:
-                        pass
+                            finally:
+                                try:
+                                    await _cleanup_upload(client, abs_url, done)
+                                except Exception as exc:
+                                    result.errors.append(f"[Module 7/cleanup] Failed to DELETE {abs_url}: {exc}")
+                        else:
+                            result.errors.append(
+                                f"[Module 7/cleanup] Upload `{fname}` succeeded at {upload_url} "
+                                "but response contained no URL/ID for automatic deletion."
+                            )
+                    except Exception as exc:
+                        result.errors.append(f"[Module 7/lifecycle] {type(exc).__name__}: {exc}")
 
         return findings

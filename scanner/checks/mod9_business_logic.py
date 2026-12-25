@@ -87,6 +87,7 @@ class BusinessLogicChecklistCheck(BaseCheck):
         active_findings: list[Finding] = []
         if ctx.active_mode:
             from ..http_client import auth_headers
+            from ..models import extract_nested
 
             hdr = auth_headers(cookie=ctx.session_cookie, bearer=ctx.bearer_token)
             if ctx.cart_url:
@@ -108,6 +109,30 @@ class BusinessLogicChecklistCheck(BaseCheck):
                             remediation="Enforce positive integer bounds server-side for quantities and monetary amounts.",
                         )
                     )
+                    # Register and run cleanup DELETE for synthetic cart item
+                    cart_id = None
+                    try:
+                        cart_id = extract_nested(neg_resp.json(), ("id", "cart_item_id", "item_id"))
+                    except Exception:
+                        cart_id = None
+                    del_url = f"{ctx.cart_url.rstrip('/')}/{cart_id}" if cart_id is not None else ctx.cart_url
+                    done_cart = {"cleaned": False}
+
+                    async def _cleanup_cart(
+                        active_client: SafeAsyncClient = client,
+                        target_url: str = del_url,
+                        state: dict[str, bool] = done_cart,
+                    ) -> None:
+                        if not state["cleaned"]:
+                            state["cleaned"] = True
+                            await active_client.request("DELETE", target_url, headers=hdr)
+
+                    ctx.cleanup_callbacks.append(_cleanup_cart)
+                    try:
+                        await _cleanup_cart(client, del_url, done_cart)
+                    except Exception as exc:
+                        result.errors.append(f"[Module 9/cleanup-cart] Failed to DELETE {del_url}: {exc}")
+
             if ctx.coupon_url:
                 c1 = await client.post(ctx.coupon_url, json_body={"code": "BRAHMASTRA_TEST_COUPON"}, headers=hdr)
                 c2 = await client.post(ctx.coupon_url, json_body={"code": "BRAHMASTRA_TEST_COUPON"}, headers=hdr)
@@ -123,6 +148,29 @@ class BusinessLogicChecklistCheck(BaseCheck):
                             remediation="Enforce atomic single-use redemption checks with database transactions/idempotency keys.",
                         )
                     )
+                if c1.status_code in (200, 201) or c2.status_code in (200, 201):
+                    coupon_id = None
+                    try:
+                        coupon_id = extract_nested(c1.json(), ("id", "redemption_id", "coupon_id"))
+                    except Exception:
+                        coupon_id = None
+                    cdel_url = f"{ctx.coupon_url.rstrip('/')}/{coupon_id}" if coupon_id is not None else ctx.coupon_url
+                    done_coupon = {"cleaned": False}
+
+                    async def _cleanup_coupon(
+                        active_client: SafeAsyncClient = client,
+                        target_url: str = cdel_url,
+                        state: dict[str, bool] = done_coupon,
+                    ) -> None:
+                        if not state["cleaned"]:
+                            state["cleaned"] = True
+                            await active_client.request("DELETE", target_url, headers=hdr)
+
+                    ctx.cleanup_callbacks.append(_cleanup_coupon)
+                    try:
+                        await _cleanup_coupon(client, cdel_url, done_coupon)
+                    except Exception as exc:
+                        result.errors.append(f"[Module 9/cleanup-coupon] Failed to DELETE {cdel_url}: {exc}")
 
         active_findings.append(
             make_finding(

@@ -2,9 +2,22 @@
 
 from __future__ import annotations
 
+import uuid
+
 from ..http_client import SafeAsyncClient, auth_headers
-from ..models import Finding, ScanContext, ScanResult, make_finding
+from ..models import Finding, ScanContext, ScanResult, extract_nested, make_finding
 from .base import BaseCheck
+
+
+def _is_spa_fallback(resp, spa_html_body: str | None) -> bool:
+    """Return True if response looks like a catch-all SPA index.html fallback."""
+    if not spa_html_body:
+        return False
+    ctype = resp.header("content-type").lower()
+    if "text/html" not in ctype:
+        return False
+    body = resp.text.strip()
+    return bool(body) and body == spa_html_body
 
 
 class AuthSessionCheck(BaseCheck):
@@ -52,6 +65,15 @@ class AuthSessionCheck(BaseCheck):
                 if tok:
                     hdr_b = auth_headers(bearer=tok)
 
+        # Probe a nonexistent route once to detect catch-all SPA index.html fallbacks
+        spa_baseline: str | None = None
+        try:
+            probe_404 = await client.get(f"{base}/__brahmastra_spa_check_{uuid.uuid4().hex[:10]}")
+            if probe_404.status_code == 200 and "text/html" in probe_404.header("content-type").lower():
+                spa_baseline = probe_404.text.strip()
+        except Exception:
+            spa_baseline = None
+
         # 1. IDOR / Broken Object-Level Authorization (replay Account A's objects with Account B)
         if hdr_a and hdr_b:
             object_urls = list(ctx.object_urls) or [
@@ -64,7 +86,11 @@ class AuthSessionCheck(BaseCheck):
                 resp_a = await client.get(obj_url, headers=hdr_a)
                 if resp_a.status_code != 200 or not resp_a.text.strip():
                     continue
+                if _is_spa_fallback(resp_a, spa_baseline):
+                    continue
                 resp_b = await client.get(obj_url, headers=hdr_b)
+                if _is_spa_fallback(resp_b, spa_baseline):
+                    continue
                 if resp_b.status_code == 200 and resp_b.text.strip() == resp_a.text.strip():
                     findings.append(
                         make_finding(
@@ -88,7 +114,7 @@ class AuthSessionCheck(BaseCheck):
         for admin_url in admin_urls:
             ctx.discovered_endpoints.add(admin_url)
             resp = await client.get(admin_url, headers=low_priv_hdr)
-            if resp.status_code == 200 and resp.text.strip():
+            if resp.status_code == 200 and resp.text.strip() and not _is_spa_fallback(resp, spa_baseline):
                 findings.append(
                     make_finding(
                         check_id="M4-PRIVESC-001",
@@ -107,7 +133,7 @@ class AuthSessionCheck(BaseCheck):
             await client.post(ctx.logout_url, headers=hdr_a)
             probe_url = (ctx.object_urls[0] if ctx.object_urls else f"{base}/api/me")
             after_resp = await client.get(probe_url, headers=hdr_a)
-            if after_resp.status_code == 200:
+            if after_resp.status_code == 200 and not _is_spa_fallback(after_resp, spa_baseline):
                 findings.append(
                     make_finding(
                         check_id="M4-SESS-001",
@@ -129,8 +155,8 @@ class AuthSessionCheck(BaseCheck):
             t1 = ""
             t2 = ""
             try:
-                t1 = str(l1.json().get("token") or l1.json().get("access_token") or "")
-                t2 = str(l2.json().get("token") or l2.json().get("access_token") or "")
+                t1 = str(extract_nested(l1.json(), ("token", "access_token")) or "")
+                t2 = str(extract_nested(l2.json(), ("token", "access_token")) or "")
             except Exception:
                 pass
             if t1 and t2 and t1 == t2:
@@ -156,26 +182,43 @@ class AuthSessionCheck(BaseCheck):
                 res_id = None
                 try:
                     payload = create_resp.json()
-                    res_id = payload.get("id")
+                    res_id = extract_nested(payload, ("id", "resource_id", "item_id", "note_id"))
                 except Exception:
                     pass
                 if res_id is not None:
                     item_url = f"{ctx.crud_create_url.rstrip('/')}/{res_id}"
-                    read_b = await client.get(item_url, headers=hdr_b)
-                    if read_b.status_code == 200:
-                        findings.append(
-                            make_finding(
-                                check_id="M4-IDOR-CRUD-READ",
-                                title=f"Active CRUD IDOR: Account B read Account A's synthetic resource ({item_url})",
-                                module=self.module,
-                                target=item_url,
-                                standard_key="idor_bola",
-                                description="Synthetic resource created by Account A was readable by Account B.",
-                                remediation="Verify resource ownership on every GET/PUT/DELETE endpoint.",
+                    done = {"cleaned": False}
+
+                    async def _cleanup_crud(active_client: SafeAsyncClient = client) -> None:
+                        if not done["cleaned"]:
+                            done["cleaned"] = True
+                            await active_client.request("DELETE", item_url, headers=hdr_a)
+
+                    ctx.cleanup_callbacks.append(_cleanup_crud)
+                    try:
+                        read_b = await client.get(item_url, headers=hdr_b)
+                        if read_b.status_code == 200 and not _is_spa_fallback(read_b, spa_baseline):
+                            findings.append(
+                                make_finding(
+                                    check_id="M4-IDOR-CRUD-READ",
+                                    title=f"Active CRUD IDOR: Account B read Account A's synthetic resource ({item_url})",
+                                    module=self.module,
+                                    target=item_url,
+                                    standard_key="idor_bola",
+                                    description="Synthetic resource created by Account A was readable by Account B.",
+                                    remediation="Verify resource ownership on every GET/PUT/DELETE endpoint.",
+                                )
                             )
-                        )
-                    # Always attempt cleanup of synthetic resource as Account A
-                    await client.request("DELETE", item_url, headers=hdr_a)
+                    finally:
+                        try:
+                            await _cleanup_crud(client)
+                        except Exception as exc:
+                            result.errors.append(f"[Module 4/cleanup] Failed to DELETE {item_url}: {exc}")
+                else:
+                    result.errors.append(
+                        f"[Module 4/cleanup] Created synthetic resource at {ctx.crud_create_url} "
+                        "but could not extract an ID to clean it up automatically."
+                    )
 
         return findings
 

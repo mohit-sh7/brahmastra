@@ -15,13 +15,49 @@ from .http_client import SafeAsyncClient
 from .models import ScanContext, ScanResult
 
 
-def discover_checks() -> list[BaseCheck]:
-    """Discover and instantiate all BaseCheck subclasses in `scanner/checks/`."""
+BUILTIN_CHECK_MODULES: frozenset[str] = frozenset(
+    {
+        "mod0_crawler",
+        "mod1_headers_tls",
+        "mod1_exposure_methods",
+        "mod1_injection_probes",
+        "mod2_source_scan",
+        "mod2_ast_sast",
+        "mod2_git_secrets",
+        "mod2_iac_scan",
+        "mod3_rate_limit",
+        "mod4_auth_session",
+        "mod5_api_security",
+        "mod6_ssrf",
+        "mod7_file_upload",
+        "mod8_deps_infra",
+        "mod9_business_logic",
+        "mod10_llm_security",
+        "mod11_custom_rules",
+    }
+)
+
+
+def discover_checks(
+    *,
+    allow_custom_plugins: bool = False,
+    skipped_out: list[str] | None = None,
+) -> list[BaseCheck]:
+    """Discover and instantiate BaseCheck subclasses in `scanner/checks/`.
+
+    By default only built-in modules in `BUILTIN_CHECK_MODULES` are imported so
+    untrusted `.py` files dropped into `scanner/checks/` cannot execute unless
+    `allow_custom_plugins=True` is explicitly passed.
+    """
     instances: list[BaseCheck] = []
     seen_classes: set[type[BaseCheck]] = set()
 
     for mod_info in sorted(pkgutil.iter_modules(checks_pkg.__path__), key=lambda m: m.name):
         if mod_info.name.startswith("_") or mod_info.name == "base":
+            continue
+        if not allow_custom_plugins and mod_info.name not in BUILTIN_CHECK_MODULES:
+            if skipped_out is not None:
+                skipped_out.append(mod_info.name)
             continue
         module = importlib.import_module(f"{checks_pkg.__name__}.{mod_info.name}")
         for _, obj in inspect.getmembers(module, inspect.isclass):
@@ -41,8 +77,21 @@ def discover_checks() -> list[BaseCheck]:
 class ScanEngine:
     """Runs applicable check plugins against a target URL and/or source tree."""
 
-    def __init__(self, plugins: list[BaseCheck] | None = None) -> None:
-        self.plugins = plugins if plugins is not None else discover_checks()
+    def __init__(
+        self,
+        plugins: list[BaseCheck] | None = None,
+        *,
+        allow_custom_plugins: bool = False,
+    ) -> None:
+        self._skipped_plugins: list[str] = []
+        self.plugins = (
+            plugins
+            if plugins is not None
+            else discover_checks(
+                allow_custom_plugins=allow_custom_plugins,
+                skipped_out=self._skipped_plugins,
+            )
+        )
 
     async def run(self, ctx: ScanContext) -> ScanResult:
         if ctx.target_url and not ctx.confirm_ownership:
@@ -53,13 +102,23 @@ class ScanEngine:
         target_label = ctx.target_url or (str(ctx.source_path) if ctx.source_path else "unknown")
         result = ScanResult(target=target_label)
 
+        for skipped in self._skipped_plugins:
+            result.errors.append(
+                f"[Engine/plugin-allowlist] Skipped unrecognized check module '{skipped}' "
+                "(pass --allow-custom-plugins to enable)."
+            )
+
         applicable = [p for p in self.plugins if p.is_applicable(ctx)]
 
         started_oob = None
         if ctx.oob_enabled and ctx.oob_server is None:
             from .oob import OobCanaryServer
 
-            started_oob = OobCanaryServer()
+            started_oob = OobCanaryServer(
+                host=ctx.oob_host,
+                port=ctx.oob_port,
+                public_url=ctx.oob_public_url,
+            )
             started_oob.start()
             ctx.oob_server = started_oob
 
@@ -72,23 +131,29 @@ class ScanEngine:
                 transport=ctx.transport,
                 allowed_hosts={h.lower() for h in ctx.scope_hosts} if ctx.scope_hosts else None,
             ) as client:
-                order_groups: dict[int, list[BaseCheck]] = {}
-                for plugin in applicable:
-                    order_groups.setdefault(plugin.order, []).append(plugin)
+                try:
+                    order_groups: dict[int, list[BaseCheck]] = {}
+                    for plugin in applicable:
+                        order_groups.setdefault(plugin.order, []).append(plugin)
 
-                for order_key in sorted(order_groups):
-                    group = order_groups[order_key]
-                    tasks = [self._run_one(p, ctx, client, result) for p in group]
-                    await asyncio.gather(*tasks)
+                    for order_key in sorted(order_groups):
+                        group = order_groups[order_key]
+                        tasks = [self._run_one(p, ctx, client, result) for p in group]
+                        await asyncio.gather(*tasks)
+                finally:
+                    # Run cleanup callbacks while SafeAsyncClient is still open
+                    for cb in list(ctx.cleanup_callbacks):
+                        try:
+                            res = cb(client) if inspect.signature(cb).parameters else cb()
+                            if inspect.isawaitable(res):
+                                await res
+                        except Exception as exc:
+                            result.errors.append(f"[Cleanup] {type(exc).__name__}: {exc}")
+                    ctx.cleanup_callbacks.clear()
         finally:
             if started_oob is not None:
                 started_oob.stop()
                 ctx.oob_server = None
-            for cb in ctx.cleanup_callbacks:
-                try:
-                    cb()
-                except Exception:
-                    pass
 
         # Ingest optional external tool reports (SARIF, Semgrep, Gitleaks)
         if ctx.external_reports:

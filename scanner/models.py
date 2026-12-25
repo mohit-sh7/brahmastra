@@ -133,7 +133,11 @@ class ScanContext:
     coupon_url: str | None = None
     cart_url: str | None = None
     oob_enabled: bool = False
+    oob_host: str = "127.0.0.1"
+    oob_port: int = 0
+    oob_public_url: str | None = None
     oob_server: Any = None
+    allow_custom_plugins: bool = False
     scan_git_history: bool = False
     osv_offline_db: str | None = None
     ai_config_path: str | None = None
@@ -151,6 +155,22 @@ class ScanContext:
     discovered_forms: list[dict[str, Any]] = field(default_factory=list)
     # Optional httpx AsyncTransport (used by tests to run in-process without sockets)
     transport: Any = None
+
+
+def extract_nested(payload: Any, keys: tuple[str, ...]) -> Any:
+    """Extract the first matching key from a JSON response, including common wrapper objects."""
+    if not isinstance(payload, dict):
+        return None
+    for key in keys:
+        if key in payload and payload[key] is not None:
+            return payload[key]
+    for wrapper in ("data", "result", "item", "resource", "file", "upload", "note", "user", "order"):
+        nested = payload.get(wrapper)
+        if isinstance(nested, dict):
+            val = extract_nested(nested, keys)
+            if val is not None:
+                return val
+    return None
 
 
 @dataclass

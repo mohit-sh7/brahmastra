@@ -67,9 +67,10 @@ class TestFirestoreRulesRealEmulator(unittest.TestCase):
         findings, res, _ = self._run_check("vulnerable")
         self.assertEqual(res.errors, [], f"Unexpected setup/untested errors: {res.errors}")
         ids = {f.id for f in findings}
-        self.assertIn("M12-FS-USER_B-GET", ids)      # Cross-user read
-        self.assertIn("M12-FS-USER_B-UPDATE", ids)   # Cross-user write
-        self.assertIn("M12-FS-PROTECTED-ROLE", ids)  # Role escalation
+        self.assertIn("M12-FS-USER_B-GET", ids)             # Cross-user read
+        self.assertIn("M12-FS-USER_B-UPDATE", ids)          # Cross-user write
+        self.assertIn("M12-FS-CREATE-PROTECTED-ROLE", ids)  # Role escalation on create
+        self.assertIn("M12-FS-PROTECTED-ROLE", ids)         # Role escalation on update
         summary = next(f for f in findings if f.id == "M12-FS-FIX-SUMMARY")
         self.assertEqual(summary.metadata["fix_status"], "verified")
 

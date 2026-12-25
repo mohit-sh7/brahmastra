@@ -162,9 +162,9 @@ class _FakeFirestoreEmulatorHandler:
                     return actor != "anon"
                 if break_owner_on_fix and actor == "alice":
                     return False
-                # Fixed: owner-only + protected field guard
+                # Fixed: owner-only + protected field guard on both create and update
                 if actor == "alice":
-                    if op == "PATCH" and "role" in (body.get("fields") or {}):
+                    if op in ("PATCH", "POST") and "role" in (body.get("fields") or {}):
                         return False
                     return True
                 return False
@@ -188,9 +188,15 @@ class _FakeFirestoreEmulatorHandler:
                 parsed = urllib.parse.urlparse(self.path)
                 length = int(self.headers.get("Content-Length", "0"))
                 data = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                actor = self._actor()
+                if parsed.path.endswith(":runQuery"):
+                    if self._allow(actor, "LIST", parsed.path, data):
+                        self._send(200, {"results": []})
+                    else:
+                        self._send(403, {"error": {"status": "PERMISSION_DENIED"}})
+                    return
                 doc_id = urllib.parse.parse_qs(parsed.query).get("documentId", ["doc"])[0]
                 full = f"{parsed.path}/{doc_id}"
-                actor = self._actor()
                 if self._allow(actor, "POST", full, data):
                     state["docs"][full] = data
                     self._send(200, data)
@@ -256,23 +262,27 @@ class TestModule12ProtocolAndFixVerification(unittest.TestCase):
                 self.assertEqual(rules_p.read_text(encoding="utf-8"), orig_rules)
                 fix_file = rules_p.with_name("firestore.fixed.rules")
                 self.assertTrue(fix_file.is_file())
-                return findings, res
+                return findings, res, fix_file.read_text(encoding="utf-8")
         finally:
             srv.shutdown()
             srv.server_close()
 
     def test_detects_three_bugs_and_verifies_fix(self):
-        findings, res = self._run_against_fake(break_owner_on_fix=False)
+        findings, res, fix_text = self._run_against_fake(break_owner_on_fix=False)
         ids = {f.id for f in findings}
         self.assertIn("M12-FS-USER_B-GET", ids)
         self.assertIn("M12-FS-USER_B-UPDATE", ids)
+        self.assertIn("M12-FS-CREATE-PROTECTED-ROLE", ids)
         self.assertIn("M12-FS-PROTECTED-ROLE", ids)
         summary = next(f for f in findings if f.id == "M12-FS-FIX-SUMMARY")
         self.assertEqual(summary.metadata["fix_status"], "verified")
+        self.assertEqual(summary.metadata["fix_scope"], "failing_collections_snippet")
+        self.assertIn("DO NOT REPLACE YOUR FULL firestore.rules WHOLESALE", fix_text)
+        self.assertIn("!request.resource.data.keys().hasAny(['role'])", fix_text)
         self.assertEqual(res.errors, [])
 
     def test_fix_not_marked_verified_if_owner_access_broken(self):
-        findings, _ = self._run_against_fake(break_owner_on_fix=True)
+        findings, _, _ = self._run_against_fake(break_owner_on_fix=True)
         summary = next(f for f in findings if f.id == "M12-FS-FIX-SUMMARY")
         self.assertEqual(summary.metadata["fix_status"], "unverified")
 

@@ -3,7 +3,9 @@ service cloud.firestore {
   match /databases/{database}/documents {
     match /users/{userId} {
       allow get, list: if request.auth != null && resource.data.ownerId == request.auth.uid;
-      allow create: if request.auth != null && request.resource.data.ownerId == request.auth.uid;
+      allow create: if request.auth != null
+        && request.resource.data.ownerId == request.auth.uid
+        && !request.resource.data.keys().hasAny(['role']);
       allow update: if request.auth != null
         && resource.data.ownerId == request.auth.uid
         && request.resource.data.ownerId == resource.data.ownerId
@@ -12,7 +14,9 @@ service cloud.firestore {
     }
     match /users/{uid}/orders/{orderId} {
       allow get, list: if request.auth != null && request.auth.uid == uid;
-      allow create: if request.auth != null && request.auth.uid == uid;
+      allow create: if request.auth != null
+        && request.auth.uid == uid
+        && !request.resource.data.keys().hasAny(['paid']);
       allow update: if request.auth != null
         && request.auth.uid == uid
         && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['paid']);

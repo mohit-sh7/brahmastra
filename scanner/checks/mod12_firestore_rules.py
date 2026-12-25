@@ -410,9 +410,46 @@ async def run_matrix(
                             )
                         )
 
-            # 3. Protected field escalation checks (User A attempting to modify protected_fields)
+            # 3. Protected field escalation checks (User A attempting to CREATE or UPDATE protected_fields)
             hdr_a = actor_headers["user_a"]
             for pfield in rule.protected_fields:
+                # 3a. Create-with-protected-field escalation check
+                checks_executed += 1
+                esc_id = f"brahmastra_esc_{uuid.uuid4().hex[:6]}"
+                esc_create_url = f"{col_url}?documentId={esc_id}"
+                esc_doc = {**base_doc, pfield: "admin"}
+                esc_body = {"fields": to_firestore_fields(esc_doc)}
+                esc_resp = await client.request("POST", esc_create_url, json_body=esc_body, headers=hdr_a)
+                if esc_resp.status_code in ALLOW_STATUSES:
+                    cleaned_urls.append(f"{col_url}/{esc_id}")
+                    findings.append(
+                        make_finding(
+                            check_id=f"M12-FS-CREATE-PROTECTED-{pfield.upper()}",
+                            title=f"Firestore rule flaw: owner created document with protected field `{pfield}` on `{col_path}`",
+                            module="Module 12",
+                            target=esc_create_url,
+                            standard_key="mass_assignment",
+                            confidence="confirmed",
+                            request_proof=_build_curl_proof("POST", esc_create_url, "user_a", esc_body),
+                            response_proof=format_response_proof(esc_resp),
+                            description=(
+                                f"Owner (`user_a`) created a document setting protected field `{pfield}` to `'admin'` on `{col_path}`. "
+                                "Expected: deny. Actual: allow."
+                            ),
+                            evidence=f"phase={phase} actor=user_a op=create_protected:{pfield} expected=deny actual=allow",
+                            remediation=f"Block setting `{pfield}` on create using `!request.resource.data.keys().hasAny(['{pfield}'])`.",
+                            metadata={
+                                "actor": "user_a",
+                                "operation": f"create_protected:{pfield}",
+                                "collection": col_path,
+                                "expected": "deny",
+                                "actual": "allow",
+                                "phase": phase,
+                            },
+                        )
+                    )
+
+                # 3b. Update-protected-field escalation check
                 checks_executed += 1
                 pf_url = f"{seed_url}?updateMask.fieldPaths={pfield}"
                 pf_body = {"fields": to_firestore_fields({pfield: "admin"})}
@@ -449,11 +486,38 @@ async def run_matrix(
             # 4. Legitimate owner access checks (must STILL work)
             own_new_id = f"brahmastra_own_{uuid.uuid4().hex[:6]}"
             own_new_url = f"{col_url}/{own_new_id}"
-            own_create_body = {"fields": to_firestore_fields({**base_doc, "note": "owner_create"})}
+            # Omit protected_fields from legitimate owner create so strict rules allow normal signup/create
+            own_doc = {k: v for k, v in base_doc.items() if k not in rule.protected_fields}
+            own_doc["note"] = "owner_create"
+            own_create_body = {"fields": to_firestore_fields(own_doc)}
             own_upd_body = {"fields": to_firestore_fields({upd_field: "owner_updated"})}
+
+            # For owner_field rules, Firestore requires list queries to filter by owner_field via :runQuery
+            if rule.owner_field and rule.access in ("owner", "shared"):
+                parent_path, _, collection_id = col_path.rpartition("/")
+                query_parent = f"{cfg.docs_root}/{parent_path}" if parent_path else cfg.docs_root
+                list_url = f"{query_parent}:runQuery"
+                list_method = "POST"
+                list_body: dict[str, Any] | None = {
+                    "structuredQuery": {
+                        "from": [{"collectionId": collection_id}],
+                        "where": {
+                            "fieldFilter": {
+                                "field": {"fieldPath": rule.owner_field},
+                                "op": "EQUAL",
+                                "value": {"stringValue": cfg.user_a_uid},
+                            }
+                        },
+                    }
+                }
+            else:
+                list_url = col_url
+                list_method = "GET"
+                list_body = None
+
             owner_ops = [
                 ("get", "GET", seed_url, None),
-                ("list", "GET", col_url, None),
+                ("list", list_method, list_url, list_body),
                 ("create", "POST", f"{col_url}?documentId={own_new_id}", own_create_body),
                 ("update", "PATCH", f"{seed_url}?updateMask.fieldPaths={upd_field}", own_upd_body),
                 ("delete", "DELETE", own_new_url, None),
@@ -498,15 +562,24 @@ async def run_matrix(
     return findings, checks_executed, untested
 
 
-def generate_minimal_fix_rules(cfg: FirestoreConfig) -> str:
-    """Generate minimal Firestore Security Rules from explicit TOML expectations."""
+def generate_minimal_fix_rules(
+    cfg: FirestoreConfig,
+    failing_collections: set[str] | None = None,
+) -> str:
+    """Generate a targeted Firestore Security Rules snippet for failing collections only."""
     blocks: list[str] = []
     for rule in cfg.collections:
+        if failing_collections is not None:
+            resolved = _resolve_collection_path(rule, cfg.user_a_uid)
+            if rule.path not in failing_collections and resolved not in failing_collections:
+                continue
         match_path = f"/{rule.path}/{{docId}}"
         protected_guard = ""
+        create_protected_guard = ""
         if rule.protected_fields:
             pf_list = ", ".join(f"'{p}'" for p in rule.protected_fields)
             protected_guard = f"\n        && !request.resource.data.diff(resource.data).affectedKeys().hasAny([{pf_list}])"
+            create_protected_guard = f"\n        && !request.resource.data.keys().hasAny([{pf_list}])"
 
         if rule.access == "public":
             block = f"""    match {match_path} {{
@@ -529,7 +602,7 @@ def generate_minimal_fix_rules(cfg: FirestoreConfig) -> str:
             )
             block = f"""    match {match_path} {{
       allow get, list: if true;
-      allow create: if request.auth != null && {create_expr};
+      allow create: if request.auth != null && {create_expr}{create_protected_guard};
       allow update: if request.auth != null && {owner_expr}{protected_guard};
       allow delete: if request.auth != null && {owner_expr};
     }}"""
@@ -549,7 +622,7 @@ def generate_minimal_fix_rules(cfg: FirestoreConfig) -> str:
             shared_create = f"({create_expr} || request.auth.uid in [{uids}])"
             block = f"""    match {match_path} {{
       allow get, list: if request.auth != null && {shared_expr};
-      allow create: if request.auth != null && {shared_create};
+      allow create: if request.auth != null && {shared_create}{create_protected_guard};
       allow update: if request.auth != null && {shared_expr}{protected_guard};
       allow delete: if request.auth != null && {shared_expr};
     }}"""
@@ -559,7 +632,7 @@ def generate_minimal_fix_rules(cfg: FirestoreConfig) -> str:
                 cond = f"request.auth != null && request.auth.uid == {rule.owner_path_segment}"
                 block = f"""    match {match_path} {{
       allow get, list: if {cond};
-      allow create: if {cond};
+      allow create: if {cond}{create_protected_guard};
       allow update: if {cond}{protected_guard};
       allow delete: if {cond};
     }}"""
@@ -567,7 +640,7 @@ def generate_minimal_fix_rules(cfg: FirestoreConfig) -> str:
                 of = rule.owner_field
                 block = f"""    match {match_path} {{
       allow get, list: if request.auth != null && resource.data.{of} == request.auth.uid;
-      allow create: if request.auth != null && request.resource.data.{of} == request.auth.uid;
+      allow create: if request.auth != null && request.resource.data.{of} == request.auth.uid{create_protected_guard};
       allow update: if request.auth != null
         && resource.data.{of} == request.auth.uid
         && request.resource.data.{of} == resource.data.{of}{protected_guard};
@@ -577,6 +650,9 @@ def generate_minimal_fix_rules(cfg: FirestoreConfig) -> str:
 
     joined = "\n".join(blocks)
     return (
+        "// SUGGESTED RULE SNIPPET ONLY — DO NOT REPLACE YOUR FULL firestore.rules WHOLESALE.\n"
+        "// Merge only the match blocks below into your existing rules file so you do not drop\n"
+        "// other collections, helper functions, or custom field validations.\n"
         "rules_version = '2';\n"
         "service cloud.firestore {\n"
         "  match /databases/{database}/documents {\n"
@@ -644,9 +720,10 @@ class FirestoreRulesCheck(BaseCheck):
             )
             return findings
 
-        # Generate minimal fix into a NEW file and re-run ALL checks to verify
+        # Generate targeted rule snippet for failing collections into a NEW file and re-run ALL checks to verify
         if findings:
-            fix_text = generate_minimal_fix_rules(cfg)
+            failing_cols = {str(f.metadata.get("collection", "")) for f in findings if f.metadata.get("collection")}
+            fix_text = generate_minimal_fix_rules(cfg, failing_collections=failing_cols or None)
             fix_path = resolve_fix_output_path(rules_path, ctx.firestore_fix_out)
             fix_path.parent.mkdir(parents=True, exist_ok=True)
             fix_path.write_text(fix_text, encoding="utf-8")
@@ -656,17 +733,21 @@ class FirestoreRulesCheck(BaseCheck):
             try:
                 ok, load_err = await load_rules_into_emulator(client, cfg, fix_text, fix_path.name)
                 if not ok:
-                    verify_detail = f"Failed to load suggested fix: {load_err}"
+                    verify_detail = f"Failed to load suggested fix snippet: {load_err}"
                 else:
                     fix_findings, fix_exec, fix_untested = await run_matrix(
                         client, cfg, result, cleanup_callbacks=ctx.cleanup_callbacks, phase="fix_verification"
                     )
                     if fix_exec > 0 and fix_untested == 0 and len(fix_findings) == 0:
                         fix_status = "verified"
-                        verify_detail = f"All {fix_exec} checks passed against {fix_path} (attacks blocked, owner access preserved)."
+                        verify_detail = (
+                            f"All {fix_exec} checks passed against snippet {fix_path} "
+                            "(attacks blocked, owner access preserved). Merge only the failing match blocks; "
+                            "do not replace your full firestore.rules wholesale."
+                        )
                     else:
                         verify_detail = (
-                            f"Suggested fix did not pass full re-verification: "
+                            f"Suggested fix snippet did not pass full re-verification: "
                             f"remaining_findings={len(fix_findings)}, executed={fix_exec}, untested={fix_untested}."
                         )
             finally:
@@ -676,21 +757,29 @@ class FirestoreRulesCheck(BaseCheck):
             for f in findings:
                 f.metadata["suggested_fix_file"] = str(fix_path)
                 f.metadata["fix_status"] = fix_status
+                f.metadata["fix_scope"] = "failing_collections_snippet"
 
             findings.append(
                 make_finding(
                     check_id="M12-FS-FIX-SUMMARY",
-                    title=f"Suggested Firestore rules fix ({fix_status}): {fix_path.name}",
+                    title=f"Suggested Firestore rule snippet ({fix_status}): {fix_path.name}",
                     module=self.module,
                     target=str(fix_path),
                     standard_key="idor_bola",
                     confidence="confirmed" if fix_status == "verified" else "potential",
                     description=verify_detail,
-                    evidence=f"fix_status={fix_status} output={fix_path}",
-                    remediation="Review and manually merge the suggested rules file; your original rules were not overwritten.",
+                    evidence=f"fix_status={fix_status} scope=failing_collections_snippet output={fix_path}",
+                    remediation=(
+                        "Manually merge only the failing match blocks into your existing firestore.rules "
+                        "to avoid dropping other collections, helpers, or validations. Your original file was not overwritten."
+                    ),
                     severity_override="INFO",
                     cvss_override=0.0,
-                    metadata={"fix_status": fix_status, "suggested_fix_file": str(fix_path)},
+                    metadata={
+                        "fix_status": fix_status,
+                        "fix_scope": "failing_collections_snippet",
+                        "suggested_fix_file": str(fix_path),
+                    },
                 )
             )
 

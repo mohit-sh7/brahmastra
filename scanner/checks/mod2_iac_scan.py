@@ -116,4 +116,74 @@ class IacScanCheck(BaseCheck):
                         )
                     )
 
+        # Graph-based IaC attack-path chaining (ingress -> privileged workload -> broad IAM)
+        for chain in analyze_iac_attack_paths(root):
+            findings.append(
+                make_finding(
+                    check_id=chain["id"],
+                    title=chain["title"],
+                    module=self.module,
+                    target=chain["target"],
+                    standard_key="privilege_escalation",
+                    confidence="confirmed",
+                    description=chain["description"],
+                    evidence=" -> ".join(chain["nodes"]),
+                    remediation="Break the attack path: restrict public ingress, drop privileged mode, and apply least-privilege IAM.",
+                    severity_override="CRITICAL",
+                    cvss_override=9.1,
+                    metadata={"attack_path": chain["nodes"]},
+                )
+            )
+
         return findings
+
+
+def analyze_iac_attack_paths(root: Path) -> list[dict]:
+    """Build a lightweight IaC resource graph linking public ingress, workloads, and IAM."""
+    from ..models import is_within_root
+
+    public_ingress: list[str] = []
+    privileged_workloads: list[str] = []
+    broad_iam: list[str] = []
+
+    for path in root.rglob("*"):
+        if not is_within_root(path, root) or not path.is_file() or any(p in SKIP_DIRS for p in path.parts):
+            continue
+        rel = str(path.relative_to(root))
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        ext = path.suffix.lower()
+        name_l = path.name.lower()
+
+        if ext in (".yaml", ".yml") and "kind:" in text and "apiVersion:" in text:
+            if re.search(r"kind\s*:\s*Ingress\b", text, flags=re.I) or re.search(r"type\s*:\s*LoadBalancer\b", text, flags=re.I):
+                public_ingress.append(f"ingress:{rel}")
+            if re.search(r"privileged\s*:\s*true", text, flags=re.I) or re.search(r"runAsNonRoot\s*:\s*false", text, flags=re.I):
+                privileged_workloads.append(f"workload:{rel}")
+        elif ext == ".tf":
+            if re.search(r'cidr_blocks\s*=\s*\[\s*"0\.0\.0\.0/0"\s*\]', text):
+                public_ingress.append(f"tf_open_cidr:{rel}")
+            if re.search(r'\\?"Action\\?"\s*:\s*\\?"\*\\?"', text) or re.search(r"actions\s*=\s*\[\s*\"\*\"\s*\]", text):
+                broad_iam.append(f"iam_wildcard:{rel}")
+        elif name_l == "dockerfile" or name_l.startswith("dockerfile."):
+            if re.search(r"^\s*USER\s+root\b", text, flags=re.M | re.I) or not re.search(r"^\s*USER\s+", text, flags=re.M | re.I):
+                privileged_workloads.append(f"container_root:{rel}")
+
+    chains: list[dict] = []
+    if public_ingress and privileged_workloads and broad_iam:
+        nodes = [public_ingress[0], privileged_workloads[0], broad_iam[0]]
+        chains.append(
+            {
+                "id": "M2-IAC-CHAIN-CRIT",
+                "title": "Chained IaC attack path: public ingress -> privileged workload -> wildcard IAM",
+                "target": nodes[0],
+                "nodes": nodes,
+                "description": (
+                    "Separate IaC misconfigurations combine into a critical exposure path: "
+                    f"{' -> '.join(nodes)}."
+                ),
+            }
+        )
+    return chains

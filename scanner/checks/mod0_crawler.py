@@ -26,6 +26,32 @@ def in_scope(url: str, allowed_hosts: set[str]) -> bool:
     return (parsed.hostname or "").lower() in allowed_hosts
 
 
+JS_ROUTE_RE = re.compile(
+    r"""(?:fetch|axios\.(?:get|post|put|patch|delete)|open)\(\s*['"`]((?:/|https?://)[^'"`\s)]+)['"`]""",
+    re.I,
+)
+JS_API_PATH_RE = re.compile(r"""['"`](/(?:api|v\d+|graphql|openapi\.json|swagger\.json)[/A-Za-z0-9_.\-?&={}:]*)['"`]""")
+SCRIPT_SRC_RE = re.compile(r"""<script\b[^>]*src=["']([^"']+)["']""", re.I)
+
+
+def extract_js_routes_and_params(base_url: str, js_text: str) -> tuple[set[str], dict[str, set[str]]]:
+    """Extract hidden API routes, GraphQL/OpenAPI paths, and query params from bundled JS."""
+    urls: set[str] = set()
+    params: dict[str, set[str]] = {}
+    for raw in list(JS_ROUTE_RE.findall(js_text)) + list(JS_API_PATH_RE.findall(js_text)):
+        cleaned = raw.strip().split("${", 1)[0]
+        if not cleaned or len(cleaned) > 200:
+            continue
+        full = urllib.parse.urljoin(base_url, cleaned)
+        parsed = urllib.parse.urlparse(full)
+        base_ep = urllib.parse.urlunparse(parsed._replace(query="", fragment=""))
+        urls.add(full)
+        q_keys = [k for k, _ in urllib.parse.parse_qsl(parsed.query)]
+        if q_keys:
+            params.setdefault(base_ep, set()).update(q_keys)
+    return urls, params
+
+
 def extract_links_and_forms(base_url: str, html_text: str) -> tuple[list[str], list[dict[str, Any]]]:
     links: list[str] = []
     for raw in HREF_RE.findall(html_text):

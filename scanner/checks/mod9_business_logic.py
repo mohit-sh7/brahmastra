@@ -192,6 +192,47 @@ class BusinessLogicChecklistCheck(BaseCheck):
                             "but no redemption ID was returned; skipping bare collection DELETE."
                         )
 
+                # Synchronized concurrent burst race-condition probe (capped at 5 synthetic requests)
+                import asyncio as _asyncio
+                import uuid as _uuid
+
+                race_code = f"BRAHMASTRA_RACE_{_uuid.uuid4().hex[:8].upper()}"
+                burst_resps = await _asyncio.gather(
+                    *[
+                        client.post(ctx.coupon_url, json_body={"code": race_code}, headers=hdr)
+                        for _ in range(5)
+                    ],
+                    return_exceptions=True,
+                )
+                ok_burst = [
+                    r for r in burst_resps if not isinstance(r, BaseException) and r.status_code in (200, 201)
+                ]
+                if len(ok_burst) >= 2:
+                    active_findings.append(
+                        make_finding(
+                            check_id="M9-LOGIC-RACE-COUPON",
+                            title=f"Concurrent coupon race condition ({len(ok_burst)}/5 succeeded)",
+                            module=self.module,
+                            target=ctx.coupon_url,
+                            standard_key="mass_assignment",
+                            confidence="confirmed",
+                            description="A synchronized burst of 5 identical synthetic coupon redemptions succeeded multiple times (TOCTOU).",
+                            evidence=f"code={race_code} accepted={len(ok_burst)}/5",
+                            remediation="Use atomic database conditional updates/unique constraints and idempotency keys.",
+                        )
+                    )
+                for br in ok_burst:
+                    try:
+                        rid = extract_nested(br.json(), ("id", "redemption_id", "coupon_id"))
+                    except Exception:
+                        rid = None
+                    if rid is not None:
+                        rdel = f"{ctx.coupon_url.rstrip('/')}/{rid}"
+                        try:
+                            await client.request("DELETE", rdel, headers=hdr)
+                        except Exception:
+                            pass
+
         active_findings.append(
             make_finding(
                 check_id="M9-LOGIC-001",

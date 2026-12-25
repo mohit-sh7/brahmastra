@@ -93,6 +93,19 @@ def parse_lockfile_packages(root: Path) -> list[tuple[str, str, str]]:
     return packages
 
 
+def enrich_vuln_exploitability(
+    vuln_id: str,
+    kev_set: set[str] | None = None,
+    epss_map: dict[str, float] | None = None,
+) -> dict[str, object]:
+    """Enrich a CVE/OSV ID with CISA KEV status and EPSS exploitability probability."""
+    vid = vuln_id.upper()
+    in_kev = bool(kev_set and vid in {k.upper() for k in kev_set})
+    epss = float(epss_map.get(vid, 0.0)) if epss_map else 0.0
+    priority = "CRITICAL" if in_kev or epss >= 0.7 else ("HIGH" if epss >= 0.3 else "NORMAL")
+    return {"in_kev": in_kev, "epss_score": round(epss, 4), "priority": priority}
+
+
 class DepsAndInfraCheck(BaseCheck):
     name = "deps_and_infra"
     module = "Module 8"
@@ -111,15 +124,22 @@ class DepsAndInfraCheck(BaseCheck):
 
         # 1. Dependency CVE lookup (offline JSON DB or OSV.dev /v1/querybatch)
         if ctx.source_path and (ctx.osv_online or ctx.osv_offline_db):
+            from ..taint import build_import_call_graph
+
             root = Path(ctx.source_path)
             pkgs = parse_lockfile_packages(root)
+            call_graph = build_import_call_graph(root)
             if ctx.osv_offline_db and Path(ctx.osv_offline_db).is_file():
                 try:
                     db = json.loads(Path(ctx.osv_offline_db).read_text(encoding="utf-8"))
+                    kev_set = set(db.get("_kev", [])) if isinstance(db, dict) else set()
+                    epss_map = db.get("_epss", {}) if isinstance(db, dict) else {}
                     for eco, name, version in pkgs:
                         key = f"{eco}:{name}=={version}"
+                        reachable = call_graph.is_package_reachable(name)
                         for vuln in db.get(key, []):
                             vid = vuln.get("id", "OSV-OFFLINE")
+                            enrich = enrich_vuln_exploitability(vid, kev_set=kev_set, epss_map=epss_map)
                             findings.append(
                                 make_finding(
                                     check_id=f"M8-OSV-{vid}",
@@ -128,8 +148,13 @@ class DepsAndInfraCheck(BaseCheck):
                                     target=key,
                                     standard_key="vulnerable_dependency",
                                     description=vuln.get("summary", f"Known advisory in {name}=={version}"),
-                                    evidence=f"Offline advisory DB: {vid}",
+                                    evidence=(
+                                        f"Offline advisory DB: {vid} | reachable={reachable} "
+                                        f"| in_kev={enrich['in_kev']} | epss={enrich['epss_score']}"
+                                    ),
                                     remediation=f"Upgrade `{name}` to a patched version per {vid}.",
+                                    severity_override="CRITICAL" if enrich["in_kev"] else None,
+                                    metadata={"reachable": reachable, **enrich},
                                 )
                             )
                 except Exception as exc:

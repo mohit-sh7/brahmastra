@@ -104,21 +104,58 @@ class PythonAstSastCheck(BaseCheck):
             return []
         findings: list[Finding] = []
         from ..models import is_test_path, is_within_root
+        from ..taint import MULTI_LANG_EXTS, analyze_multilang_taint, analyze_python_taint
 
-        for path in root.rglob("*.py"):
-            if not is_within_root(path, root):
+        for path in root.rglob("*"):
+            if not is_within_root(path, root) or not path.is_file():
                 continue
             if any(part in SKIP_DIRS for part in path.parts):
                 continue
             rel_path = path.relative_to(root)
             if not ctx.include_tests and is_test_path(rel_path):
                 continue
-            try:
-                src = path.read_text(encoding="utf-8", errors="replace")
-                tree = ast.parse(src, filename=str(path))
-            except (OSError, SyntaxError):
-                continue
-            visitor = _PythonAstVisitor(str(rel_path), src.splitlines())
-            visitor.visit(tree)
-            findings.extend(visitor.findings)
+            ext = path.suffix.lower()
+            if ext == ".py":
+                try:
+                    src = path.read_text(encoding="utf-8", errors="replace")
+                    tree = ast.parse(src, filename=str(path))
+                except (OSError, SyntaxError):
+                    continue
+                visitor = _PythonAstVisitor(str(rel_path), src.splitlines())
+                visitor.visit(tree)
+                findings.extend(visitor.findings)
+                for tf in analyze_python_taint(src, str(rel_path)):
+                    findings.append(
+                        make_finding(
+                            check_id=tf.check_id,
+                            title=tf.title,
+                            module="Module 2",
+                            target=f"{tf.file}:{tf.line}",
+                            standard_key="risky_code_pattern",
+                            confidence="confirmed",
+                            description=f"Taint flow traced from `{tf.source}` to `{tf.sink}` without a recognized sanitizer.",
+                            evidence=tf.evidence,
+                            remediation="Apply context-appropriate sanitization or parameterized APIs before passing untrusted data to this sink.",
+                        )
+                    )
+            elif ext in MULTI_LANG_EXTS:
+                try:
+                    src = path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                lang = ext.lstrip(".")
+                for tf in analyze_multilang_taint(src, str(rel_path), lang):
+                    findings.append(
+                        make_finding(
+                            check_id=tf.check_id,
+                            title=tf.title,
+                            module="Module 2",
+                            target=f"{tf.file}:{tf.line}",
+                            standard_key="risky_code_pattern",
+                            confidence="potential",
+                            description=f"Lexical taint flow ({lang}) traced from `{tf.source}` to `{tf.sink}` without a recognized sanitizer.",
+                            evidence=tf.evidence,
+                            remediation="Validate and encode untrusted inputs before passing them to dangerous sinks.",
+                        )
+                    )
         return findings

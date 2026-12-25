@@ -156,4 +156,71 @@ class SafeInjectionProbesCheck(BaseCheck):
                         )
                     )
 
+        # 6. Boolean-differential blind SQLi probe (paired true vs false vs baseline)
+        base_r = await client.get(f"{base}/search", params={"q": "brahmastra_base"})
+        true_r = await client.get(f"{base}/search", params={"q": "brahmastra_base' AND '1'='1"})
+        false_r = await client.get(f"{base}/search", params={"q": "brahmastra_base' AND '1'='2"})
+        if (
+            base_r.status_code == 200
+            and true_r.status_code == 200
+            and false_r.status_code == 200
+            and abs(len(true_r.text) - len(base_r.text)) <= 32
+            and abs(len(false_r.text) - len(true_r.text)) >= 64
+        ):
+            findings.append(
+                make_finding(
+                    check_id="M1-SQLI-BLIND-DIFF",
+                    title="Boolean-differential response anomaly (potential blind SQLi)",
+                    module=self.module,
+                    target=f"{base}/search?q=...",
+                    standard_key="sqli_error",
+                    confidence="confirmed",
+                    description="Paired boolean TRUE condition matched baseline while FALSE condition diverged structurally.",
+                    evidence=(
+                        f"baseline_len={len(base_r.text)} true_len={len(true_r.text)} "
+                        f"false_len={len(false_r.text)}"
+                    ),
+                    remediation="Use parameterized queries / prepared statements for all dynamic filters.",
+                )
+            )
+
         return findings
+
+
+def measure_timing_delta(baseline_ms: list[float], probe_ms: list[float], min_delta_ms: float = 400.0) -> tuple[bool, float]:
+    """Compare median latencies with jitter adjustment to avoid single-spike false positives."""
+    import statistics
+
+    if not baseline_ms or not probe_ms:
+        return False, 0.0
+    base_med = statistics.median(baseline_ms)
+    probe_med = statistics.median(probe_ms)
+    jitter = statistics.pstdev(baseline_ms) if len(baseline_ms) > 1 else 0.0
+    delta = probe_med - base_med
+    threshold = max(min_delta_ms, 3.0 * jitter)
+    return delta >= threshold, round(delta, 2)
+
+
+async def verify_xss_dom_playwright(url: str, timeout: float = 8.0) -> bool:
+    """Optional Playwright check confirming actual JS execution (returns False if unavailable)."""
+    try:
+        from playwright.async_api import async_playwright  # type: ignore
+    except ImportError:
+        return False
+
+    triggered = False
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        page = await browser.new_page()
+
+        async def _on_dialog(dialog):
+            nonlocal triggered
+            triggered = True
+            await dialog.dismiss()
+
+        page.on("dialog", _on_dialog)
+        try:
+            await page.goto(url, timeout=int(timeout * 1000), wait_until="networkidle")
+        finally:
+            await browser.close()
+    return triggered

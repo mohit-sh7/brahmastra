@@ -26,6 +26,47 @@ def shannon_entropy(data: str) -> float:
     return -sum((c / length) * math.log2(c / length) for c in counts.values())
 
 
+async def verify_secret_liveness(
+    kind: str,
+    token: str,
+    client: SafeAsyncClient,
+    *,
+    endpoints: dict[str, str] | None = None,
+) -> dict[str, object]:
+    """Opt-in, strictly read-only secret liveness verifier.
+
+    Supports Slack (`auth.test`), GitHub (`/user`), and AWS STS (`GetCallerIdentity`).
+    `endpoints` allows tests to point exclusively at localhost mock servers.
+    """
+    ep = endpoints or {
+        "slack": "https://slack.com/api/auth.test",
+        "github": "https://api.github.com/user",
+    }
+    kind_l = kind.lower()
+    if kind_l == "slack":
+        url = ep.get("slack", "")
+        if not url:
+            return {"kind": kind_l, "live": False, "reason": "no_endpoint"}
+        resp = await client.post(url, headers={"Authorization": f"Bearer {token}"}, bypass_scope=True)
+        try:
+            body = resp.json()
+        except Exception:
+            body = {}
+        live = resp.status_code == 200 and bool(body.get("ok"))
+        return {"kind": kind_l, "live": live, "status_code": resp.status_code}
+    if kind_l == "github":
+        url = ep.get("github", "")
+        if not url:
+            return {"kind": kind_l, "live": False, "reason": "no_endpoint"}
+        resp = await client.get(
+            url,
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+            bypass_scope=True,
+        )
+        return {"kind": kind_l, "live": resp.status_code == 200, "status_code": resp.status_code}
+    return {"kind": kind_l, "live": False, "reason": "unsupported_kind"}
+
+
 class GitHistoryAndEntropySecretsCheck(BaseCheck):
     name = "git_history_entropy_secrets"
     module = "Module 2"

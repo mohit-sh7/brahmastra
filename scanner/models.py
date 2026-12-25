@@ -28,6 +28,9 @@ class Finding:
     cvss_score: float = 0.0
     cvss_vector: str = ""
     llm_category: str | None = None
+    confidence: str = "potential"  # "confirmed" | "potential" | "informational"
+    request_proof: str = ""
+    response_proof: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -63,9 +66,12 @@ def make_finding(
     remediation: str = "",
     severity_override: str | None = None,
     cvss_override: float | None = None,
+    confidence: str | None = None,
+    request_proof: str = "",
+    response_proof: str = "",
     metadata: dict[str, Any] | None = None,
 ) -> Finding:
-    """Construct a Finding populated with OWASP/CWE/CVSS (or LLM Top 10) tags."""
+    """Construct a Finding populated with OWASP/CWE/CVSS (or LLM Top 10) tags and proof."""
     ref = STANDARDS_CATALOG.get(standard_key)
     if ref is not None:
         owasp = ref.owasp_category
@@ -81,6 +87,7 @@ def make_finding(
         llm_cat = None
 
     severity = severity_override or severity_from_cvss(cvss)
+    resolved_confidence = confidence or ("informational" if severity.upper() == "INFO" else "potential")
     return Finding(
         id=check_id,
         title=title,
@@ -95,6 +102,9 @@ def make_finding(
         cvss_score=round(float(cvss), 1),
         cvss_vector=vector,
         llm_category=llm_cat,
+        confidence=resolved_confidence,
+        request_proof=request_proof,
+        response_proof=response_proof,
         metadata=metadata or {},
     )
 
@@ -138,6 +148,7 @@ class ScanContext:
     oob_public_url: str | None = None
     oob_server: Any = None
     allow_custom_plugins: bool = False
+    include_tests: bool = False
     scan_git_history: bool = False
     osv_offline_db: str | None = None
     ai_config_path: str | None = None
@@ -195,6 +206,39 @@ async def fetch_spa_baseline(client: Any, base_url: str) -> str | None:
     except Exception:
         pass
     return None
+
+
+TEST_PATH_DIRS = frozenset({"tests", "test", "fixtures", "fixture", "mocks", "mock", "examples", "example", "__tests__"})
+
+
+def is_test_path(rel_path: Path) -> bool:
+    """Return True if path looks like a test, fixture, mock, or example file."""
+    lower_parts = {p.lower() for p in rel_path.parts[:-1]}
+    if lower_parts & TEST_PATH_DIRS:
+        return True
+    name = rel_path.name.lower()
+    return name.startswith("test_") or name.endswith("_test.py") or name.endswith(".test.js") or name.endswith(".spec.ts")
+
+
+def format_request_proof(method: str, url: str, headers: dict[str, str] | None = None) -> str:
+    """Format a safe, redacted HTTP request snippet for finding proof."""
+    lines = [f"{method.upper()} {url}"]
+    for k, v in (headers or {}).items():
+        if k.lower() in ("authorization", "cookie", "proxy-authorization", "x-api-key"):
+            lines.append(f"{k}: <redacted>")
+        else:
+            lines.append(f"{k}: {v}")
+    return "\n".join(lines)
+
+
+def format_response_proof(resp: Any, max_body: int = 240) -> str:
+    """Format a concise HTTP response snippet for finding proof."""
+    ctype = resp.header("content-type")
+    snippet = resp.text[:max_body].replace("\r", "").replace("\n", "\\n")
+    head = f"HTTP {resp.status_code}"
+    if ctype:
+        head += f" ({ctype})"
+    return f"{head}\n{snippet}"
 
 
 @dataclass

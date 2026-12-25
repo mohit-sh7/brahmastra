@@ -126,7 +126,11 @@ class BusinessLogicChecklistCheck(BaseCheck):
                         ) -> None:
                             if not state["cleaned"]:
                                 state["cleaned"] = True
-                                await active_client.request("DELETE", target_url, headers=hdr)
+                                del_r = await active_client.request("DELETE", target_url, headers=hdr)
+                                if del_r.status_code >= 400:
+                                    result.errors.append(
+                                        f"[Module 9/cleanup-cart] DELETE {target_url} returned HTTP {del_r.status_code}"
+                                    )
 
                         ctx.cleanup_callbacks.append(_cleanup_cart)
                         try:
@@ -171,7 +175,11 @@ class BusinessLogicChecklistCheck(BaseCheck):
                         ) -> None:
                             if not state["cleaned"]:
                                 state["cleaned"] = True
-                                await active_client.request("DELETE", target_url, headers=hdr)
+                                del_r = await active_client.request("DELETE", target_url, headers=hdr)
+                                if del_r.status_code >= 400:
+                                    result.errors.append(
+                                        f"[Module 9/cleanup-coupon] DELETE {target_url} returned HTTP {del_r.status_code}"
+                                    )
 
                         ctx.cleanup_callbacks.append(_cleanup_coupon)
                         try:

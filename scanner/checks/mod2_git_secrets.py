@@ -42,10 +42,15 @@ class GitHistoryAndEntropySecretsCheck(BaseCheck):
         root = Path(ctx.source_path)
         findings: list[Finding] = []
 
+        from ..models import is_test_path
+
         # 1. Entropy-based secret scan across source tree
         if root.exists():
             for path in root.rglob("*"):
                 if not path.is_file() or any(p in SKIP_DIRS for p in path.parts):
+                    continue
+                rel_path = path.relative_to(root)
+                if not ctx.include_tests and is_test_path(rel_path):
                     continue
                 if path.suffix.lower() not in {".py", ".js", ".ts", ".env", ".yaml", ".yml", ".json", ".toml", ".ini"}:
                     continue
@@ -53,7 +58,7 @@ class GitHistoryAndEntropySecretsCheck(BaseCheck):
                     text = path.read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     continue
-                rel = str(path.relative_to(root))
+                rel = str(rel_path)
                 for lineno, line in enumerate(text.splitlines(), start=1):
                     if "brahmastra: ignore" in line.lower():
                         continue

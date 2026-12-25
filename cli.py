@@ -56,6 +56,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--oob-port", type=int, default=0, help="Bind port for OOB canary server (default 0 for ephemeral).")
     p.add_argument("--oob-public-url", help="External reachable callback base URL for OOB server behind NAT/proxy/tunnel.")
     p.add_argument("--allow-custom-plugins", action="store_true", help="Allow loading unrecognized .py check modules in scanner/checks/.")
+    p.add_argument("--include-tests", action="store_true", help="Include test/fixture/mock files during source scanning (skipped by default).")
     p.add_argument("--scan-git-history", action="store_true", help="Scan recent git commit history for high-entropy secrets (Module 2).")
     p.add_argument("--login-creds-a", help="Test Account A credentials as `user:pass` or `env:VAR_NAME`.")
     p.add_argument("--login-creds-b", help="Test Account B credentials as `user:pass` or `env:VAR_NAME`.")
@@ -170,6 +171,7 @@ async def run_cli(args: argparse.Namespace) -> int:
         oob_port=int(getattr(args, "oob_port", 0) or cfg.get("oob_port", 0)),
         oob_public_url=getattr(args, "oob_public_url", None) or cfg.get("oob_public_url"),
         allow_custom_plugins=allow_custom,
+        include_tests=bool(getattr(args, "include_tests", False) or cfg.get("include_tests", False)),
         scan_git_history=args.scan_git_history or bool(cfg.get("scan_git_history", False)),
         ai_config_path=args.ai_config or cfg.get("ai_config"),
         rules_file=getattr(args, "rules_file", None) or cfg.get("rules_file"),

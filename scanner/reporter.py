@@ -63,7 +63,7 @@ def render_markdown(result: ScanResult, diff: dict[str, Any] | None = None) -> s
         tag = f" | LLM: {f.llm_category}" if f.llm_category else ""
         lines.extend(
             [
-                f"### [{f.severity}] {f.title} (`{f.id}`)",
+                f"### [{f.severity} | {f.confidence.upper()}] {f.title} (`{f.id}`)",
                 f"- **Module:** {f.module} | **Target:** `{f.target}`",
                 f"- **OWASP:** {f.owasp_category} | **CWE:** `{f.cwe_id}` | **CVSS 3.1:** {f.cvss_score} (`{f.cvss_vector}`){tag}",
                 f"- **Description:** {f.description}",
@@ -71,6 +71,10 @@ def render_markdown(result: ScanResult, diff: dict[str, Any] | None = None) -> s
         )
         if f.evidence:
             lines.append(f"- **Evidence:** `{f.evidence}`")
+        if f.request_proof:
+            lines.extend(["- **Request Proof:**", "```http", f.request_proof, "```"])
+        if f.response_proof:
+            lines.extend(["- **Response Proof:**", "```http", f.response_proof, "```"])
         if f.remediation:
             lines.append(f"- **Remediation:** {f.remediation}")
         lines.append("")
@@ -92,12 +96,18 @@ def render_html(result: ScanResult, diff: dict[str, Any] | None = None) -> str:
     rows = []
     for f in result.findings:
         std = html.escape(f.llm_category or f.owasp_category)
+        proof_html = ""
+        if f.request_proof or f.response_proof:
+            req_p = html.escape(f.request_proof)
+            res_p = html.escape(f.response_proof)
+            proof_html = f"<details><summary>Proof</summary><pre>{req_p}\n---\n{res_p}</pre></details>"
         rows.append(
             "<tr>"
-            f"<td><span class='sev sev-{html.escape(f.severity.lower())}'>{html.escape(f.severity)}</span></td>"
+            f"<td><span class='sev sev-{html.escape(f.severity.lower())}'>{html.escape(f.severity)}</span><br>"
+            f"<small>{html.escape(f.confidence.upper())}</small></td>"
             f"<td>{f.cvss_score:.1f}</td>"
             f"<td>{html.escape(f.module)}</td>"
-            f"<td><strong>{html.escape(f.title)}</strong><br><small>{html.escape(f.description)}</small></td>"
+            f"<td><strong>{html.escape(f.title)}</strong><br><small>{html.escape(f.description)}</small>{proof_html}</td>"
             f"<td><code>{html.escape(f.cwe_id)}</code><br><small>{std}</small></td>"
             f"<td><code>{html.escape(f.target)}</code></td>"
             "</tr>"

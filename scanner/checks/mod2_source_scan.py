@@ -53,25 +53,66 @@ class SourceCodeScanCheck(BaseCheck):
             result.errors.append(f"[Module 2] Source path not found: {root}")
             return findings
 
-        # Check exposed .env or .git in project root
-        for sensitive in (".env", ".git"):
-            if (root / sensitive).exists():
+        # Flag .env or .git only when actually exposed (not excluded by .gitignore / .dockerignore)
+        gitignore_text = ""
+        gi_path = root / ".gitignore"
+        if gi_path.is_file():
+            gitignore_text = gi_path.read_text(encoding="utf-8", errors="replace")
+        dockerignore_text = ""
+        di_path = root / ".dockerignore"
+        if di_path.is_file():
+            dockerignore_text = di_path.read_text(encoding="utf-8", errors="replace")
+        has_dockerfile = (root / "Dockerfile").is_file()
+
+        if (root / ".env").exists():
+            env_ignored = any(
+                ln.strip().lstrip("/") in (".env", ".env*", "*.env")
+                for ln in gitignore_text.splitlines()
+                if ln.strip() and not ln.strip().startswith("#")
+            )
+            if not env_ignored:
                 findings.append(
                     make_finding(
-                        check_id=f"M2-ROOT-{sensitive.strip('.')}",
-                        title=f"Sensitive `{sensitive}` present in project root",
+                        check_id="M2-ROOT-env",
+                        title="Exposed `.env` in project root (missing from `.gitignore`)",
                         module=self.module,
-                        target=str(root / sensitive),
+                        target=str(root / ".env"),
                         standard_key="sensitive_file",
-                        description=f"`{sensitive}` exists at the project root; ensure it is excluded from deployments and repos.",
-                        remediation=f"Add `{sensitive}` to `.gitignore` and `.dockerignore` and use secret management.",
+                        confidence="confirmed",
+                        description="`.env` exists at the project root and is not excluded in `.gitignore`.",
+                        remediation="Add `.env` to `.gitignore` and `.dockerignore` and use secret management.",
                     )
                 )
+
+        if (root / ".git").exists() and has_dockerfile:
+            git_ignored = any(
+                ln.strip().lstrip("/").rstrip("/") == ".git"
+                for ln in dockerignore_text.splitlines()
+                if ln.strip() and not ln.strip().startswith("#")
+            )
+            if not git_ignored:
+                findings.append(
+                    make_finding(
+                        check_id="M2-ROOT-git",
+                        title="`.git` may be copied into container image (missing from `.dockerignore`)",
+                        module=self.module,
+                        target=str(root / ".git"),
+                        standard_key="sensitive_file",
+                        confidence="potential",
+                        description="A `Dockerfile` is present but `.git` is not excluded in `.dockerignore`.",
+                        remediation="Add `.git` to `.dockerignore` to prevent leaking repository history into images.",
+                    )
+                )
+
+        from ..models import is_test_path
 
         for path in root.rglob("*"):
             if not path.is_file():
                 continue
             if any(part in SKIP_DIRS for part in path.parts):
+                continue
+            rel_path = path.relative_to(root)
+            if not ctx.include_tests and is_test_path(rel_path):
                 continue
             if path.suffix.lower() not in SCAN_EXTENSIONS and path.name != "requirements.txt":
                 continue
@@ -81,7 +122,7 @@ class SourceCodeScanCheck(BaseCheck):
             except OSError:
                 continue
 
-            rel = str(path.relative_to(root))
+            rel = str(rel_path)
 
             # Unpinned requirements.txt check
             if path.name == "requirements.txt":
@@ -120,6 +161,10 @@ class SourceCodeScanCheck(BaseCheck):
                             remediation="Rotate the exposed credential immediately and load secrets from environment/vault.",
                         )
                     )
+
+            # Delegate Python risky-code checks to AST analyzer (mod2_ast_sast.py) to cut regex noise
+            if path.suffix.lower() == ".py":
+                continue
 
             for label, cid, std_key, pat in RISKY_PATTERNS:
                 m = pat.search(text)

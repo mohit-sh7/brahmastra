@@ -2,11 +2,26 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 
 from ..http_client import SafeAsyncClient, auth_headers
-from ..models import Finding, ScanContext, ScanResult, extract_nested, make_finding
+from ..models import (
+    Finding,
+    ScanContext,
+    ScanResult,
+    extract_nested,
+    format_request_proof,
+    format_response_proof,
+    make_finding,
+)
 from .base import BaseCheck
+
+_SENSITIVE_OWNER_KEYS = frozenset(
+    {"id", "owner", "owner_id", "user_id", "account_id", "email", "ssn", "address", "phone", "invoice_number", "order_id"}
+)
+_VOLATILE_KEYS = frozenset({"timestamp", "request_id", "trace_id", "date", "nonce", "ts"})
+_ID_ROUTE_RE = re.compile(r"/(?:\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:/|$|\?)", re.I)
 
 
 def _is_spa_fallback(resp, spa_html_body: str | None) -> bool:
@@ -18,6 +33,42 @@ def _is_spa_fallback(resp, spa_html_body: str | None) -> bool:
         return False
     body = resp.text.strip()
     return bool(body) and body == spa_html_body
+
+
+def _idor_match_confidence(resp_a, resp_b) -> str | None:
+    """Compare two responses for BOLA/IDOR; return 'confirmed', 'potential', or None."""
+    if resp_a.status_code != 200 or resp_b.status_code != 200:
+        return None
+    body_a = resp_a.text.strip()
+    body_b = resp_b.text.strip()
+    if not body_a or not body_b:
+        return None
+
+    # Structural JSON comparison ignores volatile timestamps/request IDs
+    try:
+        ja = resp_a.json()
+        jb = resp_b.json()
+        if isinstance(ja, dict) and isinstance(jb, dict):
+            if jb.get("error") or jb.get("ok") is False:
+                return None
+            # Strip volatile metadata fields before comparing
+            norm_a = {k: v for k, v in ja.items() if k.lower() not in _VOLATILE_KEYS}
+            norm_b = {k: v for k, v in jb.items() if k.lower() not in _VOLATILE_KEYS}
+            if norm_a and norm_a == norm_b:
+                return "confirmed"
+            shared_owner = [
+                k for k in norm_a
+                if k.lower() in _SENSITIVE_OWNER_KEYS and k in norm_b and norm_a[k] == norm_b[k] and norm_a[k] not in ("", None)
+            ]
+            if shared_owner:
+                return "confirmed"
+            return None
+    except Exception:
+        pass
+
+    if body_a == body_b:
+        return "potential"
+    return None
 
 
 class AuthSessionCheck(BaseCheck):
@@ -74,13 +125,22 @@ class AuthSessionCheck(BaseCheck):
         except Exception:
             spa_baseline = None
 
-        # 1. IDOR / Broken Object-Level Authorization (replay Account A's objects with Account B)
+        # 1. Deep IDOR / BOLA (replay explicit + crawled ID-bearing URLs from Account A under Account B)
         if hdr_a and hdr_b:
-            object_urls = list(ctx.object_urls) or [
-                f"{base}/api/orders/1",
-                f"{base}/api/invoices/1",
-                f"{base}/api/profile/1",
-            ]
+            object_urls = list(ctx.object_urls)
+            if not object_urls:
+                object_urls = [
+                    f"{base}/api/orders/1",
+                    f"{base}/api/invoices/1",
+                    f"{base}/api/profile/1",
+                ]
+            # Auto-include crawled/OpenAPI routes containing numeric or UUID object IDs
+            for ep in sorted(ctx.discovered_endpoints):
+                if len(object_urls) >= 12:
+                    break
+                if _ID_ROUTE_RE.search(ep) and ep not in object_urls:
+                    object_urls.append(ep)
+
             for obj_url in object_urls:
                 ctx.discovered_endpoints.add(obj_url)
                 resp_a = await client.get(obj_url, headers=hdr_a)
@@ -91,19 +151,23 @@ class AuthSessionCheck(BaseCheck):
                 resp_b = await client.get(obj_url, headers=hdr_b)
                 if _is_spa_fallback(resp_b, spa_baseline):
                     continue
-                if resp_b.status_code == 200 and resp_b.text.strip() == resp_a.text.strip():
+                conf = _idor_match_confidence(resp_a, resp_b)
+                if conf:
                     findings.append(
                         make_finding(
                             check_id="M4-IDOR-001",
-                            title=f"Potential IDOR / BOLA on {obj_url}",
+                            title=f"{'Confirmed' if conf == 'confirmed' else 'Potential'} IDOR / BOLA on {obj_url}",
                             module=self.module,
                             target=obj_url,
                             standard_key="idor_bola",
+                            confidence=conf,
+                            request_proof=format_request_proof("GET", obj_url, hdr_b),
+                            response_proof=format_response_proof(resp_b),
                             description=(
-                                "Account B received an identical HTTP 200 response when replaying "
-                                "an object URL belonging to Account A."
+                                "Account B received Account A's object data when replaying the same object URL "
+                                "(verified via structural JSON / owner-field comparison)."
                             ),
-                            evidence=f"Account A: {resp_a.status_code}, Account B: {resp_b.status_code} (identical body length {len(resp_b.text)})",
+                            evidence=f"Account A: {resp_a.status_code}, Account B: {resp_b.status_code} (confidence={conf})",
                             remediation="Enforce server-side object ownership checks against the authenticated principal.",
                         )
                     )
@@ -122,6 +186,9 @@ class AuthSessionCheck(BaseCheck):
                         module=self.module,
                         target=admin_url,
                         standard_key="privilege_escalation",
+                        confidence="potential",
+                        request_proof=format_request_proof("GET", admin_url, low_priv_hdr),
+                        response_proof=format_response_proof(resp),
                         description="An admin-only endpoint returned HTTP 200 to a lower-privileged test session.",
                         evidence=f"HTTP {resp.status_code}, body length {len(resp.text)}",
                         remediation="Enforce role-based access control (RBAC) server-side on all privileged routes.",
@@ -141,13 +208,16 @@ class AuthSessionCheck(BaseCheck):
                         module=self.module,
                         target=ctx.logout_url,
                         standard_key="session_fixation",
+                        confidence="confirmed",
+                        request_proof=format_request_proof("GET", probe_url, hdr_a),
+                        response_proof=format_response_proof(after_resp),
                         description="Replaying Account A's token after calling logout still returned HTTP 200.",
                         evidence=f"GET {probe_url} after POST {ctx.logout_url} -> HTTP {after_resp.status_code}",
                         remediation="Invalidate server-side sessions and revoke tokens on logout; rotate tokens on login.",
                     )
                 )
 
-        # 4. Active mode: automated login token rotation check & synthetic CRUD IDOR matrix
+        # 4. Active mode: automated login token rotation check & synthetic CRUD IDOR matrix (GET + PATCH)
         if ctx.active_mode and ctx.login_url and ctx.login_creds_a:
             u, pw = ctx.login_creds_a
             l1 = await client.post(ctx.login_url, json_body={"username": u, "password": pw})
@@ -167,6 +237,9 @@ class AuthSessionCheck(BaseCheck):
                         module=self.module,
                         target=ctx.login_url,
                         standard_key="session_fixation",
+                        confidence="confirmed",
+                        request_proof=format_request_proof("POST", ctx.login_url),
+                        response_proof=format_response_proof(l2),
                         description="Two separate logins for the same account returned the identical session token.",
                         remediation="Generate a fresh unpredictable session identifier/token on every login event.",
                     )
@@ -192,7 +265,11 @@ class AuthSessionCheck(BaseCheck):
                     async def _cleanup_crud(active_client: SafeAsyncClient = client) -> None:
                         if not done["cleaned"]:
                             done["cleaned"] = True
-                            await active_client.request("DELETE", item_url, headers=hdr_a)
+                            del_r = await active_client.request("DELETE", item_url, headers=hdr_a)
+                            if del_r.status_code >= 400:
+                                result.errors.append(
+                                    f"[Module 4/cleanup] DELETE {item_url} returned HTTP {del_r.status_code}"
+                                )
 
                     ctx.cleanup_callbacks.append(_cleanup_crud)
                     try:
@@ -205,8 +282,34 @@ class AuthSessionCheck(BaseCheck):
                                     module=self.module,
                                     target=item_url,
                                     standard_key="idor_bola",
+                                    confidence="confirmed",
+                                    request_proof=format_request_proof("GET", item_url, hdr_b),
+                                    response_proof=format_response_proof(read_b),
                                     description="Synthetic resource created by Account A was readable by Account B.",
-                                    remediation="Verify resource ownership on every GET/PUT/DELETE endpoint.",
+                                    remediation="Verify resource ownership on every GET/PUT/PATCH/DELETE endpoint.",
+                                )
+                            )
+                        # Write-IDOR check (PATCH synthetic canary)
+                        patch_b = await client.request(
+                            "PATCH",
+                            item_url,
+                            json_body={"note": "brahmastra_idor_write_canary"},
+                            headers=hdr_b,
+                        )
+                        if patch_b.status_code in (200, 204):
+                            findings.append(
+                                make_finding(
+                                    check_id="M4-IDOR-CRUD-WRITE",
+                                    title=f"Active CRUD Write-IDOR: Account B modified Account A's synthetic resource ({item_url})",
+                                    module=self.module,
+                                    target=item_url,
+                                    standard_key="idor_bola",
+                                    confidence="confirmed",
+                                    request_proof=format_request_proof("PATCH", item_url, hdr_b),
+                                    response_proof=format_response_proof(patch_b),
+                                    description="Account B modified a synthetic resource owned by Account A via PATCH.",
+                                    remediation="Enforce ownership authorization on all state-changing endpoints.",
+                                    cvss_override=8.8,
                                 )
                             )
                     finally:

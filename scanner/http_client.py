@@ -69,6 +69,7 @@ class SafeAsyncClient:
         verify_tls: bool = True,
         transport: Any = None,
         allowed_hosts: set[str] | None = None,
+        auth_hosts: set[str] | None = None,
         max_response_bytes: int = 2 * 1024 * 1024,
         max_retries: int = 1,
     ) -> None:
@@ -79,6 +80,7 @@ class SafeAsyncClient:
         self.verify_tls = verify_tls
         self.transport = transport
         self.allowed_hosts = {h.lower() for h in allowed_hosts} if allowed_hosts else None
+        self.auth_hosts = {h.lower() for h in auth_hosts} if auth_hosts else self.allowed_hosts
         self.max_response_bytes = max_response_bytes
         self.max_retries = max(0, max_retries)
         self._sem = asyncio.Semaphore(self.concurrency)
@@ -92,6 +94,21 @@ class SafeAsyncClient:
         host = (urllib.parse.urlparse(url).hostname or "").lower()
         if host and host not in self.allowed_hosts:
             raise ValueError(f"Request blocked by scope_hosts allowlist: {host}")
+
+    def _sanitize_headers_for_target(
+        self, url: str, headers: dict[str, str] | None
+    ) -> dict[str, str] | None:
+        """Never send Authorization or Cookie headers to any host outside auth_hosts."""
+        if not headers or not self.auth_hosts:
+            return headers
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        if host and host not in self.auth_hosts:
+            return {
+                k: v
+                for k, v in headers.items()
+                if k.lower() not in ("authorization", "cookie", "proxy-authorization")
+            }
+        return headers
 
     async def __aenter__(self) -> "SafeAsyncClient":
         if HAS_HTTPX:
@@ -134,6 +151,7 @@ class SafeAsyncClient:
         bypass_scope: bool = False,
     ) -> HttpResponse:
         self._check_scope(url, bypass_scope=bypass_scope)
+        headers = self._sanitize_headers_for_target(url, headers)
         last_resp: HttpResponse | None = None
         for attempt in range(self.max_retries + 1):
             async with self._sem:

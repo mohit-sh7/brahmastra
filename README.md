@@ -3,11 +3,18 @@
 > **Defensive, rule-based, full-spectrum self-service vulnerability scanner** covering web apps, source code, APIs/GraphQL/JWT, supply-chain dependencies, IaC, and AI/LLM endpoints — with OWASP Top 10 (2021), CWE, CVSS 3.1, and OWASP Top 10 for LLM Applications tagging.
 
 ```text
-  Status:  v0.2.0 | License: MIT-friendly structure | Python >= 3.11
+  Status:  v0.2.0 | License: MIT | Python >= 3.11 | CI: GitHub Actions
   Mode:    Passive/read-only by default | Opt-in --active-mode for staging
-  Outputs: JSON | SARIF 2.1.0 | Markdown | HTML | Historical Diff | CI Gate
-  Tests:   19/19 passing (stdlib unittest, zero required external deps offline)
+  Outputs: JSON | SARIF 2.1.0 | Markdown | HTML | Proof + Confidence Levels
+  Edge:    Deep two-account IDOR/BOLA (structural JSON diff, GET/PATCH matrix, cleanup)
 ```
+
+![Brahmastra Demo](assets/demo.gif)
+
+- **Sample report:** [`examples/sample_report.md`](examples/sample_report.md) · [`examples/sample_report.json`](examples/sample_report.json)
+- **Docker demo:** `docker compose up --build` (runs [`demo/vulnerable_app.py`](demo/vulnerable_app.py) + Brahmastra)
+- **Benchmarks:** [`benchmarks/README.md`](benchmarks/README.md) (reproducible Juice Shop / DVWA vs OWASP ZAP harness)
+- **License:** [MIT](LICENSE) · **CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
 
 ---
 

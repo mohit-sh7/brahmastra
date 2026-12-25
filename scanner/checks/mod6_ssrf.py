@@ -152,6 +152,8 @@ class SsrfCheck(BaseCheck):
                     if not any(ind in body_l for ind in indicators):
                         continue
 
+                from ..models import format_request_proof, format_response_proof
+
                 findings.append(
                     make_finding(
                         check_id="M6-SSRF-OOB" if oob_hit else "M6-SSRF-001",
@@ -159,6 +161,9 @@ class SsrfCheck(BaseCheck):
                         module=self.module,
                         target=url,
                         standard_key="ssrf",
+                        confidence="confirmed" if oob_hit else "potential",
+                        request_proof=format_request_proof("GET", f"{url}?{param_name}={probe_url}", hdr),
+                        response_proof=format_response_proof(resp),
                         description=(
                             f"Endpoint fetched callback URL (`{probe_url}`) server-side."
                             if oob_hit

@@ -103,15 +103,20 @@ class PythonAstSastCheck(BaseCheck):
         if not root.exists():
             return []
         findings: list[Finding] = []
+        from ..models import is_test_path
+
         for path in root.rglob("*.py"):
             if any(part in SKIP_DIRS for part in path.parts):
+                continue
+            rel_path = path.relative_to(root)
+            if not ctx.include_tests and is_test_path(rel_path):
                 continue
             try:
                 src = path.read_text(encoding="utf-8", errors="replace")
                 tree = ast.parse(src, filename=str(path))
             except (OSError, SyntaxError):
                 continue
-            visitor = _PythonAstVisitor(str(path.relative_to(root)), src.splitlines())
+            visitor = _PythonAstVisitor(str(rel_path), src.splitlines())
             visitor.visit(tree)
             findings.extend(visitor.findings)
         return findings

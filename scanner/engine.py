@@ -123,13 +123,22 @@ class ScanEngine:
             ctx.oob_server = started_oob
 
         try:
+            from urllib.parse import urlparse
+
+            target_host = (urlparse(ctx.target_url).hostname or "").lower() if ctx.target_url else ""
+            allowed_hosts = {h.lower() for h in ctx.scope_hosts} if ctx.scope_hosts else (
+                {target_host} if target_host else None
+            )
+            auth_hosts = {target_host} if target_host else allowed_hosts
+
             async with SafeAsyncClient(
                 concurrency=ctx.concurrency,
                 rate_limit_rps=ctx.rate_limit_rps,
                 timeout=ctx.timeout,
                 verify_tls=ctx.verify_tls,
                 transport=ctx.transport,
-                allowed_hosts={h.lower() for h in ctx.scope_hosts} if ctx.scope_hosts else None,
+                allowed_hosts=allowed_hosts,
+                auth_hosts=auth_hosts,
             ) as client:
                 try:
                     order_groups: dict[int, list[BaseCheck]] = {}

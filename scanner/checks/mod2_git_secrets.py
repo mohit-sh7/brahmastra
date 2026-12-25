@@ -1,0 +1,110 @@
+"""Module 2 (Secrets): Shannon entropy detector & git commit history scanner."""
+
+from __future__ import annotations
+
+import math
+import re
+import subprocess
+from collections import Counter
+from pathlib import Path
+
+from ..http_client import SafeAsyncClient
+from ..models import Finding, ScanContext, ScanResult, make_finding
+from .base import BaseCheck
+
+ASSIGN_RE = re.compile(
+    r'(?i)\b(?:secret|token|api[_-]?key|password|private[_-]?key|auth)\b\s*[:=]\s*["\']([A-Za-z0-9+/=_\-]{16,})["\']'
+)
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv"}
+
+
+def shannon_entropy(data: str) -> float:
+    if not data:
+        return 0.0
+    counts = Counter(data)
+    length = len(data)
+    return -sum((c / length) * math.log2(c / length) for c in counts.values())
+
+
+class GitHistoryAndEntropySecretsCheck(BaseCheck):
+    name = "git_history_entropy_secrets"
+    module = "Module 2"
+    requires_source = True
+    order = 22
+
+    async def run(
+        self,
+        ctx: ScanContext,
+        client: SafeAsyncClient,
+        result: ScanResult,
+    ) -> list[Finding]:
+        assert ctx.source_path is not None
+        root = Path(ctx.source_path)
+        findings: list[Finding] = []
+
+        # 1. Entropy-based secret scan across source tree
+        if root.exists():
+            for path in root.rglob("*"):
+                if not path.is_file() or any(p in SKIP_DIRS for p in path.parts):
+                    continue
+                if path.suffix.lower() not in {".py", ".js", ".ts", ".env", ".yaml", ".yml", ".json", ".toml", ".ini"}:
+                    continue
+                try:
+                    text = path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                rel = str(path.relative_to(root))
+                for lineno, line in enumerate(text.splitlines(), start=1):
+                    if "brahmastra: ignore" in line.lower():
+                        continue
+                    for m in ASSIGN_RE.finditer(line):
+                        candidate = m.group(1)
+                        ent = shannon_entropy(candidate)
+                        if ent >= 3.6 and "placeholder" not in candidate.lower() and "example" not in candidate.lower():
+                            findings.append(
+                                make_finding(
+                                    check_id="M2-ENTROPY-SECRET",
+                                    title=f"High-entropy secret candidate in {rel}:{lineno}",
+                                    module=self.module,
+                                    target=f"{rel}:{lineno}",
+                                    standard_key="hardcoded_secret",
+                                    description=f"Assigned credential string has elevated Shannon entropy ({ent:.2f} bits/char).",
+                                    evidence=f"Value preview: {candidate[:4]}... (len={len(candidate)}, H={ent:.2f})",
+                                    remediation="Move secret to environment variables or a secret manager and rotate if exposed.",
+                                )
+                            )
+
+        # 2. Git commit history scan (opt-in via --scan-git-history or when .git exists)
+        if ctx.scan_git_history and (root / ".git").exists():
+            try:
+                proc = subprocess.run(
+                    ["git", "-C", str(root), "log", "-n", "50", "-p", "--no-color"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                current_commit = "unknown"
+                for line in proc.stdout.splitlines():
+                    if line.startswith("commit "):
+                        current_commit = line.split()[1][:10]
+                    elif line.startswith("+") and not line.startswith("+++"):
+                        for m in ASSIGN_RE.finditer(line[1:]):
+                            cand = m.group(1)
+                            ent = shannon_entropy(cand)
+                            if ent >= 3.6 and "placeholder" not in cand.lower():
+                                findings.append(
+                                    make_finding(
+                                        check_id="M2-GIT-HIST-SECRET",
+                                        title=f"Potential secret in git history (commit {current_commit})",
+                                        module=self.module,
+                                        target=f"git:{current_commit}",
+                                        standard_key="hardcoded_secret",
+                                        description=f"Added line in commit `{current_commit}` contains high-entropy credential (H={ent:.2f}).",
+                                        evidence=f"Preview: {cand[:4]}... (len={len(cand)})",
+                                        remediation="Rotate the leaked secret and rewrite git history if still exposed.",
+                                    )
+                                )
+            except Exception as exc:
+                result.errors.append(f"[Module 2/git-history] {type(exc).__name__}: {exc}")
+
+        return findings

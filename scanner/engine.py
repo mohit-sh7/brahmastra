@@ -1,0 +1,142 @@
+"""Plugin discovery and async execution engine for Brahmastra."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib
+import inspect
+import pkgutil
+from datetime import datetime, timezone
+from typing import Any
+
+from . import checks as checks_pkg
+from .checks.base import BaseCheck
+from .http_client import SafeAsyncClient
+from .models import ScanContext, ScanResult
+
+
+def discover_checks() -> list[BaseCheck]:
+    """Discover and instantiate all BaseCheck subclasses in `scanner/checks/`."""
+    instances: list[BaseCheck] = []
+    seen_classes: set[type[BaseCheck]] = set()
+
+    for mod_info in sorted(pkgutil.iter_modules(checks_pkg.__path__), key=lambda m: m.name):
+        if mod_info.name.startswith("_") or mod_info.name == "base":
+            continue
+        module = importlib.import_module(f"{checks_pkg.__name__}.{mod_info.name}")
+        for _, obj in inspect.getmembers(module, inspect.isclass):
+            if (
+                issubclass(obj, BaseCheck)
+                and obj is not BaseCheck
+                and not inspect.isabstract(obj)
+                and obj not in seen_classes
+            ):
+                seen_classes.add(obj)
+                instances.append(obj())
+
+    instances.sort(key=lambda c: (c.order, c.module, c.name))
+    return instances
+
+
+class ScanEngine:
+    """Runs applicable check plugins against a target URL and/or source tree."""
+
+    def __init__(self, plugins: list[BaseCheck] | None = None) -> None:
+        self.plugins = plugins if plugins is not None else discover_checks()
+
+    async def run(self, ctx: ScanContext) -> ScanResult:
+        if ctx.target_url and not ctx.confirm_ownership:
+            raise ValueError(
+                "Live-target scanning requires --confirm-ownership to verify authorization."
+            )
+
+        target_label = ctx.target_url or (str(ctx.source_path) if ctx.source_path else "unknown")
+        result = ScanResult(target=target_label)
+
+        applicable = [p for p in self.plugins if p.is_applicable(ctx)]
+
+        started_oob = None
+        if ctx.oob_enabled and ctx.oob_server is None:
+            from .oob import OobCanaryServer
+
+            started_oob = OobCanaryServer()
+            started_oob.start()
+            ctx.oob_server = started_oob
+
+        try:
+            async with SafeAsyncClient(
+                concurrency=ctx.concurrency,
+                rate_limit_rps=ctx.rate_limit_rps,
+                timeout=ctx.timeout,
+                verify_tls=ctx.verify_tls,
+                transport=ctx.transport,
+                allowed_hosts={h.lower() for h in ctx.scope_hosts} if ctx.scope_hosts else None,
+            ) as client:
+                order_groups: dict[int, list[BaseCheck]] = {}
+                for plugin in applicable:
+                    order_groups.setdefault(plugin.order, []).append(plugin)
+
+                for order_key in sorted(order_groups):
+                    group = order_groups[order_key]
+                    tasks = [self._run_one(p, ctx, client, result) for p in group]
+                    await asyncio.gather(*tasks)
+        finally:
+            if started_oob is not None:
+                started_oob.stop()
+                ctx.oob_server = None
+            for cb in ctx.cleanup_callbacks:
+                try:
+                    cb()
+                except Exception:
+                    pass
+
+        # Ingest optional external tool reports (SARIF, Semgrep, Gitleaks)
+        if ctx.external_reports:
+            from .adapters import load_external_report
+
+            for ext_path in ctx.external_reports:
+                try:
+                    result.findings.extend(load_external_report(ext_path))
+                except Exception as exc:
+                    result.errors.append(f"[Adapter/{ext_path}] {exc}")
+
+        # Deduplicate findings with identical fingerprints (keeping highest CVSS / richer evidence)
+        dedup_map: dict[str, Any] = {}
+        for f in result.findings:
+            fp = f.fingerprint
+            existing = dedup_map.get(fp)
+            if existing is None or (f.cvss_score, len(f.evidence)) > (existing.cvss_score, len(existing.evidence)):
+                dedup_map[fp] = f
+        result.findings = list(dedup_map.values())
+
+        # Apply .brahmastraignore suppression rules if configured or present in source root
+        ignore_path = ctx.ignore_file
+        if not ignore_path and ctx.source_path:
+            candidate = ctx.source_path / ".brahmastraignore"
+            if candidate.is_file():
+                ignore_path = str(candidate)
+        if ignore_path:
+            from pathlib import Path
+            from .ignore import IgnoreRules
+
+            rules = IgnoreRules.from_file(Path(ignore_path))
+            result.findings, _ = rules.filter_findings(result.findings)
+
+        result.modules_run = sorted(set(result.modules_run))
+        result.completed_at = datetime.now(timezone.utc).isoformat()
+        return result
+
+    async def _run_one(
+        self,
+        plugin: BaseCheck,
+        ctx: ScanContext,
+        client: SafeAsyncClient,
+        result: ScanResult,
+    ) -> None:
+        try:
+            findings = await plugin.run(ctx, client, result)
+            result.modules_run.append(plugin.module)
+            if findings:
+                result.findings.extend(findings)
+        except Exception as exc:  # pragma: no cover - defensive isolation
+            result.errors.append(f"[{plugin.module}/{plugin.name}] {type(exc).__name__}: {exc}")

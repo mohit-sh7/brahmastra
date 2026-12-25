@@ -1,0 +1,202 @@
+"""Module 4: Authenticated / session-aware scanning (IDOR, priv-esc, session rotation)."""
+
+from __future__ import annotations
+
+from ..http_client import SafeAsyncClient, auth_headers
+from ..models import Finding, ScanContext, ScanResult, make_finding
+from .base import BaseCheck
+
+
+class AuthSessionCheck(BaseCheck):
+    name = "auth_session_scan"
+    module = "Module 4"
+    requires_live_target = True
+    order = 40
+
+    def is_applicable(self, ctx: ScanContext) -> bool:
+        return bool(
+            ctx.target_url
+            and (
+                ctx.session_cookie
+                or ctx.bearer_token
+                or ctx.session_cookie_b
+                or ctx.bearer_token_b
+                or ctx.login_creds_a
+                or ctx.login_creds_b
+            )
+        )
+
+    async def run(
+        self,
+        ctx: ScanContext,
+        client: SafeAsyncClient,
+        result: ScanResult,
+    ) -> list[Finding]:
+        assert ctx.target_url is not None
+        base = ctx.target_url.rstrip("/")
+        findings: list[Finding] = []
+
+        hdr_a = auth_headers(cookie=ctx.session_cookie, bearer=ctx.bearer_token)
+        hdr_b = auth_headers(cookie=ctx.session_cookie_b, bearer=ctx.bearer_token_b)
+
+        # Auto-obtain bearer tokens if credentials supplied without explicit cookies/tokens
+        if ctx.login_url:
+            if not hdr_a and ctx.login_creds_a:
+                u, pw = ctx.login_creds_a
+                tok = await self._login_token(client, ctx.login_url, u, pw, result, "A")
+                if tok:
+                    hdr_a = auth_headers(bearer=tok)
+            if not hdr_b and ctx.login_creds_b:
+                u, pw = ctx.login_creds_b
+                tok = await self._login_token(client, ctx.login_url, u, pw, result, "B")
+                if tok:
+                    hdr_b = auth_headers(bearer=tok)
+
+        # 1. IDOR / Broken Object-Level Authorization (replay Account A's objects with Account B)
+        if hdr_a and hdr_b:
+            object_urls = list(ctx.object_urls) or [
+                f"{base}/api/orders/1",
+                f"{base}/api/invoices/1",
+                f"{base}/api/profile/1",
+            ]
+            for obj_url in object_urls:
+                ctx.discovered_endpoints.add(obj_url)
+                resp_a = await client.get(obj_url, headers=hdr_a)
+                if resp_a.status_code != 200 or not resp_a.text.strip():
+                    continue
+                resp_b = await client.get(obj_url, headers=hdr_b)
+                if resp_b.status_code == 200 and resp_b.text.strip() == resp_a.text.strip():
+                    findings.append(
+                        make_finding(
+                            check_id="M4-IDOR-001",
+                            title=f"Potential IDOR / BOLA on {obj_url}",
+                            module=self.module,
+                            target=obj_url,
+                            standard_key="idor_bola",
+                            description=(
+                                "Account B received an identical HTTP 200 response when replaying "
+                                "an object URL belonging to Account A."
+                            ),
+                            evidence=f"Account A: {resp_a.status_code}, Account B: {resp_b.status_code} (identical body length {len(resp_b.text)})",
+                            remediation="Enforce server-side object ownership checks against the authenticated principal.",
+                        )
+                    )
+
+        # 2. Privilege escalation: hit admin endpoints with lower-privileged session B (or A if only one provided)
+        low_priv_hdr = hdr_b or hdr_a
+        admin_urls = list(ctx.admin_urls) or [f"{base}/admin", f"{base}/api/admin/users"]
+        for admin_url in admin_urls:
+            ctx.discovered_endpoints.add(admin_url)
+            resp = await client.get(admin_url, headers=low_priv_hdr)
+            if resp.status_code == 200 and resp.text.strip():
+                findings.append(
+                    make_finding(
+                        check_id="M4-PRIVESC-001",
+                        title=f"Low-privilege session accessed admin endpoint: {admin_url}",
+                        module=self.module,
+                        target=admin_url,
+                        standard_key="privilege_escalation",
+                        description="An admin-only endpoint returned HTTP 200 to a lower-privileged test session.",
+                        evidence=f"HTTP {resp.status_code}, body length {len(resp.text)}",
+                        remediation="Enforce role-based access control (RBAC) server-side on all privileged routes.",
+                    )
+                )
+
+        # 3. Session invalidation after logout (only if logout_url explicitly provided)
+        if ctx.logout_url and hdr_a:
+            await client.post(ctx.logout_url, headers=hdr_a)
+            probe_url = (ctx.object_urls[0] if ctx.object_urls else f"{base}/api/me")
+            after_resp = await client.get(probe_url, headers=hdr_a)
+            if after_resp.status_code == 200:
+                findings.append(
+                    make_finding(
+                        check_id="M4-SESS-001",
+                        title="Session token remained valid after logout",
+                        module=self.module,
+                        target=ctx.logout_url,
+                        standard_key="session_fixation",
+                        description="Replaying Account A's token after calling logout still returned HTTP 200.",
+                        evidence=f"GET {probe_url} after POST {ctx.logout_url} -> HTTP {after_resp.status_code}",
+                        remediation="Invalidate server-side sessions and revoke tokens on logout; rotate tokens on login.",
+                    )
+                )
+
+        # 4. Active mode: automated login token rotation check & synthetic CRUD IDOR matrix
+        if ctx.active_mode and ctx.login_url and ctx.login_creds_a:
+            u, pw = ctx.login_creds_a
+            l1 = await client.post(ctx.login_url, json_body={"username": u, "password": pw})
+            l2 = await client.post(ctx.login_url, json_body={"username": u, "password": pw})
+            t1 = ""
+            t2 = ""
+            try:
+                t1 = str(l1.json().get("token") or l1.json().get("access_token") or "")
+                t2 = str(l2.json().get("token") or l2.json().get("access_token") or "")
+            except Exception:
+                pass
+            if t1 and t2 and t1 == t2:
+                findings.append(
+                    make_finding(
+                        check_id="M4-SESS-ROTATE",
+                        title="Session/JWT token did not rotate across fresh logins",
+                        module=self.module,
+                        target=ctx.login_url,
+                        standard_key="session_fixation",
+                        description="Two separate logins for the same account returned the identical session token.",
+                        remediation="Generate a fresh unpredictable session identifier/token on every login event.",
+                    )
+                )
+
+        if ctx.active_mode and ctx.crud_create_url and hdr_a and hdr_b:
+            create_resp = await client.post(
+                ctx.crud_create_url,
+                json_body={"name": "brahmastra_test_resource", "note": "synthetic_idor_check"},
+                headers=hdr_a,
+            )
+            if create_resp.status_code in (200, 201):
+                res_id = None
+                try:
+                    payload = create_resp.json()
+                    res_id = payload.get("id")
+                except Exception:
+                    pass
+                if res_id is not None:
+                    item_url = f"{ctx.crud_create_url.rstrip('/')}/{res_id}"
+                    read_b = await client.get(item_url, headers=hdr_b)
+                    if read_b.status_code == 200:
+                        findings.append(
+                            make_finding(
+                                check_id="M4-IDOR-CRUD-READ",
+                                title=f"Active CRUD IDOR: Account B read Account A's synthetic resource ({item_url})",
+                                module=self.module,
+                                target=item_url,
+                                standard_key="idor_bola",
+                                description="Synthetic resource created by Account A was readable by Account B.",
+                                remediation="Verify resource ownership on every GET/PUT/DELETE endpoint.",
+                            )
+                        )
+                    # Always attempt cleanup of synthetic resource as Account A
+                    await client.request("DELETE", item_url, headers=hdr_a)
+
+        return findings
+
+    async def _login_token(
+        self,
+        client: SafeAsyncClient,
+        login_url: str,
+        username: str,
+        password: str,
+        result: ScanResult,
+        label: str,
+    ) -> str:
+        try:
+            resp = await client.post(
+                login_url,
+                json_body={"username": username, "password": password},
+            )
+            if resp.status_code in (200, 201):
+                data = resp.json()
+                return str(data.get("token") or data.get("access_token") or "")
+            result.errors.append(f"[Module 4/auto-login-{label}] HTTP {resp.status_code}")
+        except Exception as exc:
+            result.errors.append(f"[Module 4/auto-login-{label}] {type(exc).__name__}: {exc}")
+        return ""

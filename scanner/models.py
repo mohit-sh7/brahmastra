@@ -173,6 +173,30 @@ def extract_nested(payload: Any, keys: tuple[str, ...]) -> Any:
     return None
 
 
+def is_spa_fallback(resp: Any, spa_html_body: str | None) -> bool:
+    """Return True if an HTTP response matches a catch-all SPA index.html fallback."""
+    if not spa_html_body:
+        return False
+    ctype = resp.header("content-type").lower()
+    if "text/html" not in ctype:
+        return False
+    body = resp.text.strip()
+    return bool(body) and body == spa_html_body
+
+
+async def fetch_spa_baseline(client: Any, base_url: str) -> str | None:
+    """Fetch a random nonexistent route once to fingerprint catch-all SPA HTML fallbacks."""
+    import uuid
+
+    try:
+        probe = await client.get(f"{base_url.rstrip('/')}/__brahmastra_spa_check_{uuid.uuid4().hex[:10]}")
+        if probe.status_code == 200 and "text/html" in probe.header("content-type").lower():
+            return probe.text.strip()
+    except Exception:
+        pass
+    return None
+
+
 @dataclass
 class ScanResult:
     """Aggregated result of a Brahmastra scan."""

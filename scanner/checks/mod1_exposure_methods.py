@@ -36,11 +36,21 @@ class ExposureAndMethodsCheck(BaseCheck):
         base = ctx.target_url.rstrip("/")
         findings: list[Finding] = []
 
+        from ..models import fetch_spa_baseline, is_spa_fallback
+
+        spa_baseline = await fetch_spa_baseline(client, base)
+
         # Sensitive files check (strictly read-only GET)
         for path, signatures in SENSITIVE_PATHS:
             target = f"{base}/{path}"
             resp = await client.get(target)
             if resp.status_code == 200 and resp.text.strip():
+                if is_spa_fallback(resp, spa_baseline):
+                    continue
+                ctype = resp.header("content-type").lower()
+                # Binary archives like backup.zip shouldn't match an HTML error/fallback page
+                if path.endswith(".zip") and "text/html" in ctype:
+                    continue
                 body_head = resp.text[:400]
                 if not signatures or any(sig in body_head for sig in signatures):
                     findings.append(
@@ -71,10 +81,11 @@ class ExposureAndMethodsCheck(BaseCheck):
                 )
             )
 
-        # Risky HTTP methods via OPTIONS (non-destructive)
+        # Risky HTTP methods via OPTIONS (non-destructive, exact token match)
         opt_resp = await client.options(f"{base}/")
-        allow_hdr = opt_resp.header("allow").upper()
-        enabled = [m for m in RISKY_METHODS if m in allow_hdr]
+        allow_hdr = opt_resp.header("allow")
+        advertised = {tok.strip().upper() for tok in allow_hdr.split(",") if tok.strip()}
+        enabled = [m for m in RISKY_METHODS if m in advertised]
         if enabled:
             findings.append(
                 make_finding(
@@ -111,10 +122,14 @@ class ExposureAndMethodsCheck(BaseCheck):
                 )
             )
 
-        # Host header reflection check
+        # Host header reflection check (ignore explicit 400/403/421 rejection pages)
         evil_host = "brahmastra-host-check.invalid"
         host_resp = await client.get(f"{base}/", headers={"Host": evil_host})
-        if evil_host in host_resp.header("location") or evil_host in host_resp.text[:2000]:
+        host_body = host_resp.text[:2000]
+        is_host_rejection = host_resp.status_code in (400, 403, 421) or any(
+            tok in host_body.lower() for tok in ("invalid host", "disallowed host", "bad host")
+        )
+        if not is_host_rejection and (evil_host in host_resp.header("location") or evil_host in host_body):
             findings.append(
                 make_finding(
                     check_id="M1-HOST-001",

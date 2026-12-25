@@ -31,6 +31,11 @@ class CustomDeclarativeRulesCheck(BaseCheck):
             result.errors.append(f"[Module 11] Rules file not found: {rpath}")
             return []
 
+        MAX_RULES_BYTES = 2 * 1024 * 1024
+        if rpath.stat().st_size > MAX_RULES_BYTES:
+            result.errors.append(f"[Module 11] Rules file exceeds {MAX_RULES_BYTES} bytes limit: {rpath}")
+            return []
+
         rules = json.loads(rpath.read_text(encoding="utf-8"))
         if not isinstance(rules, list):
             result.errors.append("[Module 11] Rules file must contain a JSON array of rule objects.")

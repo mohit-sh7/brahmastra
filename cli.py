@@ -121,16 +121,45 @@ async def run_cli(args: argparse.Namespace) -> int:
     cfg = load_toml_config(args.config) if getattr(args, "config", None) else {}
     url = args.url or cfg.get("url")
     source = args.source or cfg.get("source")
-    confirm = args.confirm_ownership or bool(cfg.get("confirm_ownership", False))
+    if cfg.get("confirm_ownership"):
+        print(
+            "Warning: ignoring 'confirm_ownership' in --config; pass --confirm-ownership on the CLI.",
+            file=sys.stderr,
+        )
+    confirm = bool(args.confirm_ownership)
+
+    test_ai_endpoint = args.test_ai_endpoint or cfg.get("test_ai_endpoint")
+    login_url = args.login_url or cfg.get("login_url")
+    logout_url = args.logout_url or cfg.get("logout_url")
+    upload_endpoint = args.upload_endpoint or cfg.get("upload_endpoint")
+    object_urls = args.object_url or list(cfg.get("object_urls", []))
+    admin_urls = args.admin_url or list(cfg.get("admin_urls", []))
+    crud_create_url = args.crud_create_url or cfg.get("crud_create_url")
+    cart_url = args.cart_url or cfg.get("cart_url")
+    coupon_url = args.coupon_url or cfg.get("coupon_url")
+    ssrf_canary_url = args.ssrf_canary_url or cfg.get("ssrf_canary_url")
+    any_network_target = bool(
+        url
+        or test_ai_endpoint
+        or login_url
+        or logout_url
+        or upload_endpoint
+        or object_urls
+        or admin_urls
+        or crud_create_url
+        or cart_url
+        or coupon_url
+        or ssrf_canary_url
+    )
 
     firestore_rules = getattr(args, "firestore_rules", None) or cfg.get("firestore_rules")
     rules_config = getattr(args, "rules_config", None) or cfg.get("rules_config")
     firestore_fix_out = getattr(args, "firestore_fix_out", None) or cfg.get("firestore_fix_out")
 
-    if not url and not source and not firestore_rules and not rules_config:
-        print("Error: provide at least --url, --source, or --firestore-rules/--rules-config.", file=sys.stderr)
+    if not any_network_target and not source and not firestore_rules and not rules_config:
+        print("Error: provide at least --url, a network target, --source, or --firestore-rules/--rules-config.", file=sys.stderr)
         return 2
-    if url and not confirm:
+    if any_network_target and not confirm:
         print("Error: live-target scanning requires --confirm-ownership.", file=sys.stderr)
         return 2
 
@@ -157,7 +186,12 @@ async def run_cli(args: argparse.Namespace) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
-    allow_custom = bool(getattr(args, "allow_custom_plugins", False) or cfg.get("allow_custom_plugins", False))
+    if cfg.get("allow_custom_plugins"):
+        print(
+            "Warning: ignoring 'allow_custom_plugins' in --config; pass --allow-custom-plugins on the CLI.",
+            file=sys.stderr,
+        )
+    allow_custom = bool(getattr(args, "allow_custom_plugins", False))
 
     ctx = ScanContext(
         target_url=url,
@@ -225,8 +259,10 @@ async def run_cli(args: argparse.Namespace) -> int:
         print(render_json(result, diff=diff))
 
     summary = result.executive_summary()
+    suppressed = summary.get("suppressed_findings", 0)
+    sup_txt = f" | suppressed={suppressed}" if suppressed else ""
     print(
-        f"Summary: {summary['total_findings']} findings | "
+        f"Summary: {summary['total_findings']} findings{sup_txt} | "
         f"risk={summary['total_risk_score']} | "
         f"counts={summary['counts_by_severity']}",
         file=sys.stderr,

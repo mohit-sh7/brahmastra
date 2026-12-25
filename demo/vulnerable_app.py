@@ -103,9 +103,12 @@ class DemoVulnHandler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    import os
+
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8080
-    srv = ThreadingHTTPServer(("0.0.0.0", port), DemoVulnHandler)
-    print(f"Brahmastra demo vulnerable target listening on http://0.0.0.0:{port}", flush=True)
+    bind_host = os.environ.get("DEMO_BIND_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    srv = ThreadingHTTPServer((bind_host, port), DemoVulnHandler)
+    print(f"Brahmastra demo vulnerable target listening on http://{bind_host}:{port}", flush=True)
     srv.serve_forever()
 
 

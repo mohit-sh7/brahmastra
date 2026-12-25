@@ -42,12 +42,13 @@ class GitHistoryAndEntropySecretsCheck(BaseCheck):
         root = Path(ctx.source_path)
         findings: list[Finding] = []
 
-        from ..models import is_test_path
+        import os
+        from ..models import is_test_path, is_within_root
 
         # 1. Entropy-based secret scan across source tree
         if root.exists():
             for path in root.rglob("*"):
-                if not path.is_file() or any(p in SKIP_DIRS for p in path.parts):
+                if not is_within_root(path, root) or not path.is_file() or any(p in SKIP_DIRS for p in path.parts):
                     continue
                 rel_path = path.relative_to(root)
                 if not ctx.include_tests and is_test_path(rel_path):
@@ -79,14 +80,59 @@ class GitHistoryAndEntropySecretsCheck(BaseCheck):
                                 )
                             )
 
-        # 2. Git commit history scan (opt-in via --scan-git-history or when .git exists)
-        if ctx.scan_git_history and (root / ".git").exists():
+        # 2. Git commit history scan (opt-in via --scan-git-history)
+        git_dir = root / ".git"
+        if ctx.scan_git_history and git_dir.exists() and is_within_root(git_dir, root):
             try:
+                safe_env = os.environ.copy()
+                safe_env.update(
+                    {
+                        "GIT_CONFIG_NOSYSTEM": "1",
+                        "GIT_PAGER": "cat",
+                        "GIT_EXTERNAL_DIFF": "",
+                        "GIT_ASKPASS": "",
+                        "GIT_TERMINAL_PROMPT": "0",
+                    }
+                )
                 proc = subprocess.run(
-                    ["git", "-C", str(root), "log", "-n", "50", "-p", "--no-color"],
+                    [
+                        "git",
+                        "-C",
+                        str(root),
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "-c",
+                        "core.fsmonitor=false",
+                        "-c",
+                        "core.pager=cat",
+                        "-c",
+                        "core.editor=true",
+                        "-c",
+                        "core.attributesFile=/dev/null",
+                        "-c",
+                        "diff.external=",
+                        "-c",
+                        "filter.lfs.smudge=",
+                        "-c",
+                        "filter.lfs.clean=",
+                        "-c",
+                        "filter.lfs.process=",
+                        "-c",
+                        "credential.helper=",
+                        "log",
+                        "-n",
+                        "50",
+                        "-p",
+                        "--no-color",
+                        "--no-textconv",
+                        "--no-ext-diff",
+                        "--no-signature",
+                        "--no-mailmap",
+                    ],
                     capture_output=True,
                     text=True,
                     timeout=15,
+                    env=safe_env,
                 )
                 current_commit = "unknown"
                 for line in proc.stdout.splitlines():

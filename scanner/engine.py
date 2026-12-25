@@ -95,12 +95,18 @@ class ScanEngine:
         )
 
     async def run(self, ctx: ScanContext) -> ScanResult:
-        if ctx.target_url and not ctx.confirm_ownership:
+        from .models import has_network_target
+
+        if has_network_target(ctx) and not ctx.confirm_ownership:
             raise ValueError(
                 "Live-target scanning requires --confirm-ownership to verify authorization."
             )
 
-        target_label = ctx.target_url or (str(ctx.source_path) if ctx.source_path else "unknown")
+        target_label = (
+            ctx.target_url
+            or ctx.test_ai_endpoint
+            or (str(ctx.source_path) if ctx.source_path else "unknown")
+        )
         result = ScanResult(target=target_label)
 
         for skipped in self._skipped_plugins:
@@ -126,7 +132,8 @@ class ScanEngine:
         try:
             from urllib.parse import urlparse
 
-            target_host = (urlparse(ctx.target_url).hostname or "").lower() if ctx.target_url else ""
+            primary_url = ctx.target_url or ctx.test_ai_endpoint or ""
+            target_host = (urlparse(primary_url).hostname or "").lower() if primary_url else ""
             if not target_host and ctx.firestore_config_path:
                 try:
                     from .checks.mod12_firestore_rules import load_firestore_config
@@ -139,6 +146,12 @@ class ScanEngine:
                 {target_host} if target_host else None
             )
             auth_hosts = {target_host} if target_host else allowed_hosts
+            auth_origins: set[str] | None = None
+            if primary_url:
+                parsed_p = urlparse(primary_url)
+                if parsed_p.scheme and parsed_p.hostname:
+                    eff_port = parsed_p.port or (443 if parsed_p.scheme.lower() == "https" else 80)
+                    auth_origins = {f"{parsed_p.scheme.lower()}://{parsed_p.hostname.lower()}:{eff_port}"}
 
             async with SafeAsyncClient(
                 concurrency=ctx.concurrency,
@@ -148,6 +161,7 @@ class ScanEngine:
                 transport=ctx.transport,
                 allowed_hosts=allowed_hosts,
                 auth_hosts=auth_hosts,
+                auth_origins=auth_origins,
             ) as client:
                 try:
                     order_groups: dict[int, list[BaseCheck]] = {}
@@ -192,18 +206,13 @@ class ScanEngine:
                 dedup_map[fp] = f
         result.findings = list(dedup_map.values())
 
-        # Apply .brahmastraignore suppression rules if configured or present in source root
-        ignore_path = ctx.ignore_file
-        if not ignore_path and ctx.source_path:
-            candidate = ctx.source_path / ".brahmastraignore"
-            if candidate.is_file():
-                ignore_path = str(candidate)
-        if ignore_path:
+        # Apply suppression rules ONLY when explicitly requested via --ignore-file (never auto-load from scanned repo)
+        if ctx.ignore_file:
             from pathlib import Path
             from .ignore import IgnoreRules
 
-            rules = IgnoreRules.from_file(Path(ignore_path))
-            result.findings, _ = rules.filter_findings(result.findings)
+            rules = IgnoreRules.from_file(Path(ctx.ignore_file))
+            result.findings, result.suppressed_count = rules.filter_findings(result.findings)
 
         result.modules_run = sorted(set(result.modules_run))
         result.completed_at = datetime.now(timezone.utc).isoformat()

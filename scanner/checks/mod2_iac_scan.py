@@ -30,8 +30,10 @@ class IacScanCheck(BaseCheck):
             return []
         findings: list[Finding] = []
 
+        from ..models import is_within_root
+
         for path in root.rglob("*"):
-            if not path.is_file() or any(p in SKIP_DIRS for p in path.parts):
+            if not is_within_root(path, root) or not path.is_file() or any(p in SKIP_DIRS for p in path.parts):
                 continue
             rel = str(path.relative_to(root))
             name_l = path.name.lower()

@@ -16,7 +16,7 @@ VERBOSE_ERROR_PATTERNS = [
     re.compile(r"SQLSTATE\[[0-9A-Z]+\]", re.I),
     re.compile(r"at [\w.$]+\([\w]+\.java:\d+\)"),
     re.compile(r"System\.NullReferenceException", re.I),
-    re.compile(r"Fatal error:.*on line \d+", re.I),
+    re.compile(r"Fatal error:[^\r\n]{0,200}?on line \d+", re.I),
 ]
 
 

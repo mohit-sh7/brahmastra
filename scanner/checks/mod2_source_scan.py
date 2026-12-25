@@ -53,18 +53,22 @@ class SourceCodeScanCheck(BaseCheck):
             result.errors.append(f"[Module 2] Source path not found: {root}")
             return findings
 
+        from ..models import is_test_path, is_within_root
+
         # Flag .env or .git only when actually exposed (not excluded by .gitignore / .dockerignore)
         gitignore_text = ""
         gi_path = root / ".gitignore"
-        if gi_path.is_file():
+        if gi_path.is_file() and is_within_root(gi_path, root):
             gitignore_text = gi_path.read_text(encoding="utf-8", errors="replace")
         dockerignore_text = ""
         di_path = root / ".dockerignore"
-        if di_path.is_file():
+        if di_path.is_file() and is_within_root(di_path, root):
             dockerignore_text = di_path.read_text(encoding="utf-8", errors="replace")
-        has_dockerfile = (root / "Dockerfile").is_file()
+        df_path = root / "Dockerfile"
+        has_dockerfile = df_path.is_file() and is_within_root(df_path, root)
 
-        if (root / ".env").exists():
+        env_path = root / ".env"
+        if env_path.exists() and is_within_root(env_path, root):
             env_ignored = any(
                 ln.strip().lstrip("/") in (".env", ".env*", "*.env")
                 for ln in gitignore_text.splitlines()
@@ -76,7 +80,7 @@ class SourceCodeScanCheck(BaseCheck):
                         check_id="M2-ROOT-env",
                         title="Exposed `.env` in project root (missing from `.gitignore`)",
                         module=self.module,
-                        target=str(root / ".env"),
+                        target=str(env_path),
                         standard_key="sensitive_file",
                         confidence="confirmed",
                         description="`.env` exists at the project root and is not excluded in `.gitignore`.",
@@ -84,7 +88,8 @@ class SourceCodeScanCheck(BaseCheck):
                     )
                 )
 
-        if (root / ".git").exists() and has_dockerfile:
+        git_path = root / ".git"
+        if git_path.exists() and is_within_root(git_path, root) and has_dockerfile:
             git_ignored = any(
                 ln.strip().lstrip("/").rstrip("/") == ".git"
                 for ln in dockerignore_text.splitlines()
@@ -96,7 +101,7 @@ class SourceCodeScanCheck(BaseCheck):
                         check_id="M2-ROOT-git",
                         title="`.git` may be copied into container image (missing from `.dockerignore`)",
                         module=self.module,
-                        target=str(root / ".git"),
+                        target=str(git_path),
                         standard_key="sensitive_file",
                         confidence="potential",
                         description="A `Dockerfile` is present but `.git` is not excluded in `.dockerignore`.",
@@ -104,10 +109,8 @@ class SourceCodeScanCheck(BaseCheck):
                     )
                 )
 
-        from ..models import is_test_path
-
         for path in root.rglob("*"):
-            if not path.is_file():
+            if not is_within_root(path, root) or not path.is_file():
                 continue
             if any(part in SKIP_DIRS for part in path.parts):
                 continue

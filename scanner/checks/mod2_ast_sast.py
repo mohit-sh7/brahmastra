@@ -103,9 +103,11 @@ class PythonAstSastCheck(BaseCheck):
         if not root.exists():
             return []
         findings: list[Finding] = []
-        from ..models import is_test_path
+        from ..models import is_test_path, is_within_root
 
         for path in root.rglob("*.py"):
+            if not is_within_root(path, root):
+                continue
             if any(part in SKIP_DIRS for part in path.parts):
                 continue
             rel_path = path.relative_to(root)

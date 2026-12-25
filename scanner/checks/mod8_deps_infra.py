@@ -26,17 +26,19 @@ WEAK_CIPHER_TOKENS = ("RC4", "DES", "3DES", "MD5", "NULL", "EXPORT", "ANON")
 
 def parse_lockfile_packages(root: Path) -> list[tuple[str, str, str]]:
     """Extract (ecosystem, name, version) tuples from common lockfiles."""
+    from ..models import is_within_root
+
     packages: list[tuple[str, str, str]] = []
 
     req_file = root / "requirements.txt"
-    if req_file.is_file():
+    if req_file.is_file() and is_within_root(req_file, root):
         for line in req_file.read_text(encoding="utf-8", errors="replace").splitlines():
             m = re.match(r"^\s*([A-Za-z0-9_.\-]+)==([A-Za-z0-9_.\-+]+)", line)
             if m:
                 packages.append(("PyPI", m.group(1), m.group(2)))
 
     pkg_lock = root / "package-lock.json"
-    if pkg_lock.is_file():
+    if pkg_lock.is_file() and is_within_root(pkg_lock, root):
         try:
             data = json.loads(pkg_lock.read_text(encoding="utf-8", errors="replace"))
             deps = data.get("dependencies", {})
@@ -48,7 +50,7 @@ def parse_lockfile_packages(root: Path) -> list[tuple[str, str, str]]:
             pass
 
     poetry_lock = root / "poetry.lock"
-    if poetry_lock.is_file():
+    if poetry_lock.is_file() and is_within_root(poetry_lock, root):
         text = poetry_lock.read_text(encoding="utf-8", errors="replace")
         for block in text.split("[[package]]")[1:]:
             nm = re.search(r'^\s*name\s*=\s*"([^"]+)"', block, flags=re.M)
@@ -57,19 +59,19 @@ def parse_lockfile_packages(root: Path) -> list[tuple[str, str, str]]:
                 packages.append(("PyPI", nm.group(1), vm.group(1)))
 
     yarn_lock = root / "yarn.lock"
-    if yarn_lock.is_file():
+    if yarn_lock.is_file() and is_within_root(yarn_lock, root):
         text = yarn_lock.read_text(encoding="utf-8", errors="replace")
         for m in re.finditer(r'^"?(@?[^@\s"]+)@[^":\n]+"?:\s*\n\s+version\s+"([^"]+)"', text, flags=re.M):
             packages.append(("npm", m.group(1), m.group(2)))
 
     pnpm_lock = root / "pnpm-lock.yaml"
-    if pnpm_lock.is_file():
+    if pnpm_lock.is_file() and is_within_root(pnpm_lock, root):
         text = pnpm_lock.read_text(encoding="utf-8", errors="replace")
         for m in re.finditer(r"^\s*'?/?(@?[^@:\s']+)@([0-9][A-Za-z0-9.\-+]*)", text, flags=re.M):
             packages.append(("npm", m.group(1), m.group(2)))
 
     cargo_lock = root / "Cargo.lock"
-    if cargo_lock.is_file():
+    if cargo_lock.is_file() and is_within_root(cargo_lock, root):
         text = cargo_lock.read_text(encoding="utf-8", errors="replace")
         for block in text.split("[[package]]")[1:]:
             nm = re.search(r'^\s*name\s*=\s*"([^"]+)"', block, flags=re.M)
@@ -78,7 +80,7 @@ def parse_lockfile_packages(root: Path) -> list[tuple[str, str, str]]:
                 packages.append(("crates.io", nm.group(1), vm.group(1)))
 
     go_sum = root / "go.sum"
-    if go_sum.is_file():
+    if go_sum.is_file() and is_within_root(go_sum, root):
         seen_go: set[tuple[str, str]] = set()
         for line in go_sum.read_text(encoding="utf-8", errors="replace").splitlines():
             parts = line.split()

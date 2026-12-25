@@ -52,6 +52,20 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE", "TRACE"})
+
+
+def _normalize_origin(url: str) -> str:
+    """Return canonical 'scheme://host:port' origin key for strict credential scoping."""
+    parsed = urllib.parse.urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if not scheme or not host:
+        return ""
+    port = parsed.port or (443 if scheme == "https" else 80)
+    return f"{scheme}://{host}:{port}"
+
+
 class SafeAsyncClient:
     """Rate-limited, concurrency-capped async HTTP client.
 
@@ -70,6 +84,7 @@ class SafeAsyncClient:
         transport: Any = None,
         allowed_hosts: set[str] | None = None,
         auth_hosts: set[str] | None = None,
+        auth_origins: set[str] | None = None,
         max_response_bytes: int = 2 * 1024 * 1024,
         max_retries: int = 1,
     ) -> None:
@@ -81,6 +96,11 @@ class SafeAsyncClient:
         self.transport = transport
         self.allowed_hosts = {h.lower() for h in allowed_hosts} if allowed_hosts else None
         self.auth_hosts = {h.lower() for h in auth_hosts} if auth_hosts else self.allowed_hosts
+        self.auth_origins = (
+            {_normalize_origin(o) for o in auth_origins if _normalize_origin(o)}
+            if auth_origins
+            else None
+        )
         self.max_response_bytes = max_response_bytes
         self.max_retries = max(0, max_retries)
         self._sem = asyncio.Semaphore(self.concurrency)
@@ -98,11 +118,19 @@ class SafeAsyncClient:
     def _sanitize_headers_for_target(
         self, url: str, headers: dict[str, str] | None
     ) -> dict[str, str] | None:
-        """Never send Authorization or Cookie headers to any host outside auth_hosts."""
-        if not headers or not self.auth_hosts:
+        """Never send Authorization or Cookie headers to any origin outside auth_origins/auth_hosts."""
+        if not headers:
             return headers
-        host = (urllib.parse.urlparse(url).hostname or "").lower()
-        if host and host not in self.auth_hosts:
+        strip = False
+        if self.auth_origins is not None:
+            origin = _normalize_origin(url)
+            if origin not in self.auth_origins:
+                strip = True
+        elif self.auth_hosts:
+            host = (urllib.parse.urlparse(url).hostname or "").lower()
+            if host and host not in self.auth_hosts:
+                strip = True
+        if strip:
             return {
                 k: v
                 for k, v in headers.items()
@@ -152,14 +180,16 @@ class SafeAsyncClient:
     ) -> HttpResponse:
         self._check_scope(url, bypass_scope=bypass_scope)
         headers = self._sanitize_headers_for_target(url, headers)
+        upper_method = method.upper()
+        effective_retries = self.max_retries if upper_method in IDEMPOTENT_METHODS else 0
         last_resp: HttpResponse | None = None
-        for attempt in range(self.max_retries + 1):
+        for attempt in range(effective_retries + 1):
             async with self._sem:
                 await self._throttle()
                 started = time.monotonic()
                 if HAS_HTTPX and self._httpx_client is not None:
-                    resp = await self._httpx_client.request(
-                        method.upper(),
+                    async with self._httpx_client.stream(
+                        upper_method,
                         url,
                         headers=headers,
                         params=params,
@@ -168,20 +198,26 @@ class SafeAsyncClient:
                         content=content,
                         follow_redirects=follow_redirects,
                         timeout=timeout or self.timeout,
-                    )
-                    raw = [(k, v) for k, v in resp.headers.multi_items()]
-                    last_resp = HttpResponse(
-                        url=str(resp.url),
-                        status_code=resp.status_code,
-                        headers=dict(resp.headers),
-                        text=resp.text[: self.max_response_bytes],
-                        raw_headers=raw,
-                        elapsed_ms=(time.monotonic() - started) * 1000.0,
-                    )
+                    ) as resp:
+                        buf = bytearray()
+                        async for chunk in resp.aiter_bytes():
+                            remaining = self.max_response_bytes - len(buf)
+                            if remaining <= 0:
+                                break
+                            buf.extend(chunk[:remaining])
+                        raw = [(k, v) for k, v in resp.headers.multi_items()]
+                        last_resp = HttpResponse(
+                            url=str(resp.url),
+                            status_code=resp.status_code,
+                            headers=dict(resp.headers),
+                            text=bytes(buf).decode("utf-8", errors="replace"),
+                            raw_headers=raw,
+                            elapsed_ms=(time.monotonic() - started) * 1000.0,
+                        )
                 else:
                     last_resp = await asyncio.to_thread(
                         self._urllib_request,
-                        method.upper(),
+                        upper_method,
                         url,
                         headers=headers,
                         params=params,
@@ -192,7 +228,7 @@ class SafeAsyncClient:
                         timeout=timeout or self.timeout,
                         started=started,
                     )
-            if last_resp.status_code not in (502, 503, 504) or attempt >= self.max_retries:
+            if last_resp.status_code not in (502, 503, 504) or attempt >= effective_retries:
                 return last_resp
             await asyncio.sleep(0.2 * (attempt + 1))
         assert last_resp is not None

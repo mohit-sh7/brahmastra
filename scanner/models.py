@@ -244,6 +244,34 @@ def format_response_proof(resp: Any, max_body: int = 240) -> str:
     return f"{head}\n{snippet}"
 
 
+def is_within_root(path: Path, root: Path) -> bool:
+    """Return True if path resolves inside root (blocks symlink traversal outside --source)."""
+    try:
+        resolved_root = root.resolve(strict=False)
+        resolved_path = path.resolve(strict=True)
+        resolved_path.relative_to(resolved_root)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def has_network_target(ctx: ScanContext) -> bool:
+    """Return True if ScanContext specifies any live network target URL."""
+    return bool(
+        ctx.target_url
+        or ctx.test_ai_endpoint
+        or ctx.login_url
+        or ctx.logout_url
+        or ctx.upload_endpoint
+        or ctx.object_urls
+        or ctx.admin_urls
+        or ctx.crud_create_url
+        or ctx.cart_url
+        or ctx.coupon_url
+        or ctx.ssrf_canary_url
+    )
+
+
 @dataclass
 class ScanResult:
     """Aggregated result of a Brahmastra scan."""
@@ -257,6 +285,7 @@ class ScanResult:
     checklist: list[dict[str, Any]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     modules_run: list[str] = field(default_factory=list)
+    suppressed_count: int = 0
 
     def executive_summary(self) -> dict[str, Any]:
         counts = {sev: 0 for sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")}
@@ -273,6 +302,7 @@ class ScanResult:
 
         return {
             "total_findings": len(self.findings),
+            "suppressed_findings": self.suppressed_count,
             "total_risk_score": round(total_risk, 1),
             "counts_by_severity": counts,
             "top_5_fix_first": [

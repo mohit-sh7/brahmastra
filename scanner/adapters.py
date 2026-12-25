@@ -8,11 +8,16 @@ from pathlib import Path
 from .models import Finding, make_finding
 
 
+MAX_REPORT_BYTES = 10 * 1024 * 1024
+
+
 def load_external_report(path: str | Path) -> list[Finding]:
     """Normalize findings from SARIF 2.1.0 or Semgrep/Gitleaks/Trivy JSON reports."""
     p = Path(path)
     if not p.is_file():
         return []
+    if p.stat().st_size > MAX_REPORT_BYTES:
+        raise ValueError(f"External report exceeds {MAX_REPORT_BYTES} bytes limit: {p}")
     data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
     findings: list[Finding] = []
 

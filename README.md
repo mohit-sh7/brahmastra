@@ -96,7 +96,7 @@ CLI / .brahmastra.toml
 
 | Guarantee | Mechanism |
 | :--- | :--- |
-| Explicit authorization | Live scans fail with exit code `2` unless `--confirm-ownership` is passed. |
+| Explicit authorization | Live scans for **any** network target (including `--test-ai-endpoint` without `--url`) fail with exit code `2` unless `--confirm-ownership` is passed on the CLI; `--config` cannot grant it. |
 | Passive by default | State-modifying staging checks require `--active-mode`. |
 | Synthetic data & cleanup | Active CRUD/upload/cart/coupon checks use `brahmastra_test_*` markers and issue cleanup `DELETE` requests. |
 | Rate & resource caps | `SafeAsyncClient` enforces concurrency semaphore, RPS throttling, 2 MB response cap, and transient retry limits. |
@@ -195,16 +195,16 @@ firebase emulators:exec --only firestore --project demo-brahmastra \
 ### `.brahmastra.toml` (`--config`)
 ```toml
 url = "https://staging.example.com"
-confirm_ownership = true
+# NOTE: confirm_ownership is intentionally ignored in --config; pass --confirm-ownership on the CLI.
 active_mode = true
 scope_hosts = ["staging.example.com"]
 state_db = "crawl.db"
 osv_online = true
-ignore_file = ".brahmastraignore"
+ignore_file = "/path/to/trusted.brahmastraignore"
 ```
 
 ### `.brahmastraignore` (`--ignore-file`)
-Supports exact check IDs, finding fingerprints, or `fnmatch` globs against finding IDs/targets:
+Brahmastra **never** auto-loads `.brahmastraignore` from the scanned repository. Pass `--ignore-file <path>` explicitly to suppress findings; the suppressed count is reported in the executive summary and CLI stderr. Supports exact check IDs, finding fingerprints, or `fnmatch` globs against finding IDs/targets:
 ```text
 # Ignore known test fixture
 M2-AST-EVAL

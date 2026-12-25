@@ -19,9 +19,23 @@ _REDACTION_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"), "<redacted-jwt>"),
     (re.compile(r"(?i)((?:proxy-)?authorization\s*:\s*)(?:bearer\s+)?[^\s\r\n\\]+"), r"\1<redacted>"),
     (re.compile(r"(?i)((?:set-)?cookie\s*:\s*)[^\r\n\\]+"), r"\1<redacted>"),
-    (re.compile(r"(?i)\b((?:password|passwd|secret|secret_key|api_key|token)\s*[:=]\s*['\"]?)([^\s'\",;]{6,})"), r"\1<redacted>"),
+    # Connection URL passwords (must run BEFORE email regex so user:pass@host is handled accurately)
+    (re.compile(r"([A-Za-z][A-Za-z0-9+.\-]*://[^:@/\s'\"`]*:)([^@/\s'\"`]+)(@)"), r"\1<redacted>\3"),
+    # Prefixed/suffixed env/config keys (DB_PASSWORD=..., APP_SECRET_KEY=...) and quoted JSON keys ("password": "...", "access_token": "...")
+    (
+        re.compile(
+            r"(?i)(['\"]?[A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|api_key|apikey|access_token|refresh_token|id_token|client_secret|auth_token|private_key|token)[A-Za-z0-9_.-]*['\"]?\s*[:=]\s*['\"]?)(?!<redacted)([^\s'\",;}{]+)"
+        ),
+        r"\1<redacted>",
+    ),
     (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "<redacted-email>"),
     (re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "<redacted-ssn>"),
+    (
+        re.compile(
+            r"(?<![\w+])(?:\+\d{1,3}[\s.\-](?:\(\d{2,4}\)[\s.\-]?|\d{2,5}[\s.\-]))?(?:\(\d{2,4}\)[\s.\-]?|\d{3,5}[\s.\-])\d{3,5}(?:[\s.\-]\d{3,5})?(?!\w)"
+        ),
+        "<redacted-phone>",
+    ),
 ]
 
 

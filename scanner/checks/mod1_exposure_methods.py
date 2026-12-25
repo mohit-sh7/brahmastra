@@ -52,7 +52,11 @@ class ExposureAndMethodsCheck(BaseCheck):
                 if path.endswith(".zip") and "text/html" in ctype:
                     continue
                 body_head = resp.text[:400]
-                if not signatures or any(sig in body_head for sig in signatures):
+                matched = [sig for sig in signatures if sig in body_head]
+                if not signatures or matched:
+                    ev = f"HTTP {resp.status_code}, size={len(resp.text)} bytes"
+                    if matched:
+                        ev += f", matched_signatures={matched}"
                     findings.append(
                         make_finding(
                             check_id=f"M1-EXP-{path.replace('/', '_').replace('.', '')}",
@@ -61,7 +65,7 @@ class ExposureAndMethodsCheck(BaseCheck):
                             target=target,
                             standard_key="sensitive_file",
                             description=f"Read-only request returned HTTP 200 for sensitive path `/{path}`.",
-                            evidence=f"HTTP {resp.status_code}, snippet: {body_head[:100]!r}",
+                            evidence=ev,
                             remediation=f"Block public web access to `/{path}` and remove sensitive artifacts from webroot.",
                         )
                     )

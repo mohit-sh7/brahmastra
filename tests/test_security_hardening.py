@@ -406,6 +406,96 @@ class TestSecurityHardening(unittest.TestCase):
         self.assertIn("DEMO_BIND_HOST=0.0.0.0", compose)
         self.assertIn('"127.0.0.1:8080:8080"', compose)
 
+    def test_11_redaction_gaps_all_formats(self):
+        secrets = [
+            "s3cr3tvalue",
+            "myverysecret",
+            "tok123456",
+            "pw123",
+            "at_secret_99",
+            "cs_xyz987",
+            "sup3rs3cr3t",
+            "redispass123",
+            "mongopw99",
+            "+1-555-234-5678",
+            "(555) 234-5678",
+            "+91 98765 43210",
+        ]
+        blob = (
+            "DB_PASSWORD=s3cr3tvalue APP_SECRET_KEY=myverysecret OAUTH_TOKEN=tok123456\n"
+            '{"password": "pw123", "access_token": "at_secret_99", "client_secret": "cs_xyz987"}\n'
+            "postgres://appuser:sup3rs3cr3t@db.internal:5432/prod\n"
+            "redis://:redispass123@cache.local:6379/0\n"
+            "mongodb+srv://admin:mongopw99@cluster0.example.net/db\n"
+            "call +1-555-234-5678 or (555) 234-5678 or +91 98765 43210"
+        )
+        f = make_finding(
+            check_id="M1-REDACT-GAPS",
+            title="Redaction gaps test",
+            module="Module 1",
+            target="http://127.0.0.1:8080/debug",
+            standard_key="hardcoded_secret",
+            description=blob,
+            evidence=blob,
+            request_proof=blob,
+            response_proof=blob,
+        )
+        res = ScanResult(target="http://127.0.0.1:8080", findings=[f])
+        outputs = {
+            "json": render_json(res),
+            "md": render_markdown(res),
+            "html": render_html(res),
+            "sarif": render_sarif(res),
+        }
+        for fmt, content in outputs.items():
+            for sec in secrets:
+                self.assertNotIn(sec, content, f"Unredacted value leaked in {fmt}: {sec}")
+
+    def test_12_sensitive_file_evidence_no_raw_body(self):
+        from scanner.checks.mod1_exposure_methods import ExposureAndMethodsCheck
+
+        raw_secret = "live_env_secret_value_9988"
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/.env":
+                    body = f"DB_PASSWORD={raw_secret}\nSECRET=abc123\n".encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_OPTIONS(self):
+                self.send_response(204)
+                self.end_headers()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            ctx = ScanContext(target_url=f"http://127.0.0.1:{port}", confirm_ownership=True)
+            res = ScanResult(target=ctx.target_url or "")
+
+            async def _run():
+                async with SafeAsyncClient(allowed_hosts={"127.0.0.1"}, rate_limit_rps=100) as c:
+                    return await ExposureAndMethodsCheck().run(ctx, c, res)
+
+            findings = asyncio.run(_run())
+            env_findings = [f for f in findings if f.id == "M1-EXP-env"]
+            self.assertEqual(len(env_findings), 1)
+            self.assertNotIn(raw_secret, env_findings[0].evidence)
+            self.assertNotIn(raw_secret, env_findings[0].response_proof)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

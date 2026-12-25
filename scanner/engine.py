@@ -34,6 +34,7 @@ BUILTIN_CHECK_MODULES: frozenset[str] = frozenset(
         "mod9_business_logic",
         "mod10_llm_security",
         "mod11_custom_rules",
+        "mod12_firestore_rules",
     }
 )
 
@@ -126,6 +127,14 @@ class ScanEngine:
             from urllib.parse import urlparse
 
             target_host = (urlparse(ctx.target_url).hostname or "").lower() if ctx.target_url else ""
+            if not target_host and ctx.firestore_config_path:
+                try:
+                    from .checks.mod12_firestore_rules import load_firestore_config
+
+                    fs_cfg = load_firestore_config(ctx.firestore_config_path)
+                    target_host = fs_cfg.emulator_host.strip("[]").lower()
+                except Exception:
+                    target_host = ""
             allowed_hosts = {h.lower() for h in ctx.scope_hosts} if ctx.scope_hosts else (
                 {target_host} if target_host else None
             )

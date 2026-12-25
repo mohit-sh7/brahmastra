@@ -1,0 +1,23 @@
+project_id = "demo-brahmastra"
+emulator_host = "127.0.0.1"
+emulator_port = 8080
+
+[users]
+user_a_uid = "alice"
+user_b_uid = "bob"
+user_a_email = "alice@demo.local"
+user_b_email = "bob@demo.local"
+
+[[collections]]
+path = "users"
+access = "owner"
+owner_field = "ownerId"
+protected_fields = ["role"]
+allowed_update_fields = ["note"]
+
+[[collections]]
+path = "users/{uid}/orders"
+access = "owner"
+owner_path_segment = "uid"
+protected_fields = ["paid"]
+allowed_update_fields = ["note"]

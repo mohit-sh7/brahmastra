@@ -153,6 +153,9 @@ class ScanContext:
     osv_offline_db: str | None = None
     ai_config_path: str | None = None
     rules_file: str | None = None
+    firestore_rules_path: str | None = None
+    firestore_config_path: str | None = None
+    firestore_fix_out: str | None = None
     ignore_file: str | None = None
     external_reports: list[str] = field(default_factory=list)
     cleanup_callbacks: list[Any] = field(default_factory=list)

@@ -169,6 +169,24 @@ python3 cli.py \
   --out current.json
 ```
 
+### 5. Firestore Security Rules Authorization Testing (Module 12, Emulator-Only)
+
+In plain language: Module 12 loads your Firestore Security Rules into a **local Firestore Emulator** (`demo-` project ID only), seeds a sample document owned by Alice using the emulator owner token, and then tries five actions (`get`, `list`, `create`, `update`, `delete`) as **Bob** and as an **anonymous stranger**. It also checks whether Alice can tamper with locked-down `protected_fields` (like `role` or `paid`) and verifies that Alice's legitimate access still works. If it finds flaws, it writes a minimal suggested fix to a **new** `.fixed.rules` file (never overwriting your file), loads it into the emulator, and re-runs **all** checks — marking it `"verified"` only if every attack fails and owner access still works.
+
+```bash
+firebase emulators:exec --only firestore --project demo-brahmastra \
+  "python3 cli.py \
+    --firestore-rules examples/firestore/vulnerable/firestore.rules \
+    --rules-config examples/firestore/vulnerable/rules.toml \
+    --out firestore_report.json"
+```
+
+**Module 12 Limitations:**
+- Runs strictly against a **loopback Firestore Emulator** (`127.0.0.1`, `localhost`, `::1`) and a `demo-` project ID; exits with code `2` otherwise.
+- Generates minimal template rules from the explicit TOML config (`owner`, `public_read`, `public`, `shared`); it does **not** perform arbitrary AST rewrites of complex custom helper functions, `get()`/`exists()` cross-document lookups, custom JWT claims, or Cloud Storage rules.
+- Does not model compound Firestore queries, batched writes, or transactions.
+- Tests requiring a **real** Firestore Emulator run in the `firestore-emulator` CI job ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)); offline environments skip `tests/test_firestore_rules_emulator.py` unless `FIRESTORE_EMULATOR_HOST` is set.
+
 ---
 
 ## Configuration Files

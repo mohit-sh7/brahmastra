@@ -62,6 +62,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--login-creds-b", help="Test Account B credentials as `user:pass` or `env:VAR_NAME`.")
     p.add_argument("--config", help="Path to `.brahmastra.toml` config file.")
     p.add_argument("--rules-file", help="Path to JSON declarative custom rules file (Module 11).")
+    p.add_argument("--firestore-rules", help="Path to Firestore Security Rules file (Module 12, emulator-only).")
+    p.add_argument("--rules-config", help="Path to TOML config for Module 12 Firestore rules checks.")
+    p.add_argument("--firestore-fix-out", help="Optional output path for suggested Firestore rules fix (never overwrites input).")
     p.add_argument("--ai-config", help="Path to JSON adapter config for custom AI endpoint field mapping (Module 10).")
     p.add_argument("--ignore-file", help="Path to `.brahmastraignore` suppression file.")
     p.add_argument("--import-report", action="append", default=[], help="External SARIF/Semgrep/Gitleaks/Trivy JSON report to merge.")
@@ -120,12 +123,32 @@ async def run_cli(args: argparse.Namespace) -> int:
     source = args.source or cfg.get("source")
     confirm = args.confirm_ownership or bool(cfg.get("confirm_ownership", False))
 
-    if not url and not source:
-        print("Error: provide at least --url or --source.", file=sys.stderr)
+    firestore_rules = getattr(args, "firestore_rules", None) or cfg.get("firestore_rules")
+    rules_config = getattr(args, "rules_config", None) or cfg.get("rules_config")
+    firestore_fix_out = getattr(args, "firestore_fix_out", None) or cfg.get("firestore_fix_out")
+
+    if not url and not source and not firestore_rules and not rules_config:
+        print("Error: provide at least --url, --source, or --firestore-rules/--rules-config.", file=sys.stderr)
         return 2
     if url and not confirm:
         print("Error: live-target scanning requires --confirm-ownership.", file=sys.stderr)
         return 2
+
+    if firestore_rules or rules_config:
+        if not firestore_rules or not rules_config:
+            print("Error: both --firestore-rules and --rules-config are required for Module 12.", file=sys.stderr)
+            return 2
+        from scanner.checks.mod12_firestore_rules import (
+            FirestoreConfigError,
+            FirestoreSafetyError,
+            load_firestore_config,
+        )
+
+        try:
+            load_firestore_config(rules_config)
+        except (FirestoreSafetyError, FirestoreConfigError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
 
     try:
         creds_a = _parse_creds(getattr(args, "login_creds_a", None))
@@ -175,6 +198,9 @@ async def run_cli(args: argparse.Namespace) -> int:
         scan_git_history=args.scan_git_history or bool(cfg.get("scan_git_history", False)),
         ai_config_path=args.ai_config or cfg.get("ai_config"),
         rules_file=getattr(args, "rules_file", None) or cfg.get("rules_file"),
+        firestore_rules_path=firestore_rules,
+        firestore_config_path=rules_config,
+        firestore_fix_out=firestore_fix_out,
         ignore_file=args.ignore_file or cfg.get("ignore_file"),
         external_reports=args.import_report or list(cfg.get("external_reports", [])),
         concurrency=args.concurrency,
@@ -205,6 +231,19 @@ async def run_cli(args: argparse.Namespace) -> int:
         f"counts={summary['counts_by_severity']}",
         file=sys.stderr,
     )
+
+    setup_errors = [
+        e for e in result.errors
+        if e.startswith("[Module 12/setup]") or e.startswith("[Module 12/untested]")
+    ]
+    if setup_errors:
+        print(
+            f"MODULE 12 FAILURE: {len(setup_errors)} setup/untested error(s) — refusing to report pass.",
+            file=sys.stderr,
+        )
+        for err in setup_errors:
+            print(f"  {err}", file=sys.stderr)
+        return 1
 
     if args.ci:
         failing = [f for f in result.findings if meets_threshold(f.severity, args.fail_on)]

@@ -81,12 +81,162 @@ _SESSIONS: dict[str, dict[str, Any]] = {}
 _STATE_BINDINGS: dict[str, tuple[str, float]] = {}
 _STATE_LOCK = threading.Lock()
 _RATE_LIMITER = _RateLimiter()
+_FIREBASE_TOKEN_CACHE: dict[str, tuple[dict[str, Any], float]] = {}
+_FIREBASE_CACHE_LOCK = threading.Lock()
+_VERIFIED_DOMAINS: dict[tuple[str, str], float] = {}
+_DOMAIN_LOCK = threading.Lock()
+_EPHEMERAL_DOMAIN_SECRET = secrets.token_bytes(32)
+_DOMAIN_VERIFY_TTL_SECONDS = 24 * 60 * 60
+_FIREBASE_CACHE_TTL_SECONDS = 60.0
 _OAUTH_CLIENT: GitHubOAuthClient | None = None
 _OAUTH_CLIENT_KEY: tuple[str, str, str] | None = None
 
 
 def _sha256_hex(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _decode_jwt_payload_unverified(token: str) -> dict[str, Any] | None:
+    """Decode JWT payload for defense-in-depth aud/iss checks after server-side verification."""
+    import base64
+
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    try:
+        padded = parts[1] + "=" * (-len(parts[1]) % 4)
+        data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def verify_firebase_id_token(id_token: str) -> dict[str, Any] | None:
+    """Verify a Firebase ID token server-side via Google Identity Toolkit accounts:lookup.
+
+    Returns user dict {uid, email, email_verified} on success, or None (fail closed).
+    """
+    token = (id_token or "").strip()
+    if not token or token.count(".") != 2 or len(token) > 8192:
+        return None
+    api_key = os.environ.get("FIREBASE_API_KEY", "").strip()
+    if not api_key:
+        return None
+
+    now = time.time()
+    cache_key = _sha256_hex(token)
+    with _FIREBASE_CACHE_LOCK:
+        cached = _FIREBASE_TOKEN_CACHE.get(cache_key)
+        if cached and cached[1] > now:
+            return cached[0]
+        if len(_FIREBASE_TOKEN_CACHE) > 500:
+            expired = [k for k, (_, exp) in _FIREBASE_TOKEN_CACHE.items() if exp <= now]
+            for k in expired:
+                _FIREBASE_TOKEN_CACHE.pop(k, None)
+
+    url = f"https://identitytoolkit.googleapis.com/v1/accounts:lookup?key={urllib.parse.quote(api_key, safe='')}"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps({"idToken": token}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            if resp.status != 200:
+                return None
+            payload = json.loads(resp.read(65536).decode("utf-8"))
+    except Exception:
+        return None
+
+    users = payload.get("users")
+    if not isinstance(users, list) or not users or not isinstance(users[0], dict):
+        return None
+    user_rec = users[0]
+    uid = str(user_rec.get("localId") or "").strip()
+    if not uid or user_rec.get("disabled") is True:
+        return None
+
+    # Defense in depth: confirm aud/iss match FIREBASE_PROJECT_ID when configured
+    project_id = os.environ.get("FIREBASE_PROJECT_ID", "").strip()
+    if project_id:
+        claims = _decode_jwt_payload_unverified(token)
+        if claims is not None:
+            aud = str(claims.get("aud") or "")
+            iss = str(claims.get("iss") or "")
+            if aud and aud != project_id:
+                return None
+            if iss and iss != f"https://securetoken.google.com/{project_id}":
+                return None
+
+    verified_user = {
+        "uid": uid,
+        "email": str(user_rec.get("email") or ""),
+        "email_verified": bool(user_rec.get("emailVerified", False)),
+    }
+    with _FIREBASE_CACHE_LOCK:
+        _FIREBASE_TOKEN_CACHE[cache_key] = (verified_user, now + _FIREBASE_CACHE_TTL_SECONDS)
+    return verified_user
+
+
+def _domain_challenge_token(uid: str, hostname: str) -> str:
+    secret_raw = os.environ.get("BRAHMASTRA_DOMAIN_SECRET", "").encode("utf-8")
+    key = secret_raw if secret_raw else _EPHEMERAL_DOMAIN_SECRET
+    norm_host = hostname.strip().lower().rstrip(".")
+    digest = hmac.new(key, f"brahmastra-verify:{uid}:{norm_host}".encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"brahmastra-verify={digest[:32]}"
+
+
+def _record_verified_domain(uid: str, hostname: str) -> None:
+    norm_host = hostname.strip().lower().rstrip(".")
+    with _DOMAIN_LOCK:
+        _VERIFIED_DOMAINS[(uid, norm_host)] = time.time() + _DOMAIN_VERIFY_TTL_SECONDS
+
+
+def _is_domain_verified_for_user(uid: str, hostname: str) -> bool:
+    if not uid:
+        return False
+    norm_host = hostname.strip().lower().rstrip(".")
+    now = time.time()
+    with _DOMAIN_LOCK:
+        exp = _VERIFIED_DOMAINS.get((uid, norm_host))
+        if exp is None:
+            return False
+        if exp <= now:
+            _VERIFIED_DOMAINS.pop((uid, norm_host), None)
+            return False
+        return True
+
+
+def _fetch_well_known_token(hostname: str) -> str:
+    """Fetch /.well-known/brahmastra-verify.txt via SSRF-safe pinned SafeAsyncClient."""
+    from scanner.http_client import SafeAsyncClient
+
+    norm_host = hostname.strip().lower().rstrip(".")
+
+    async def _go() -> str:
+        async with SafeAsyncClient(
+            timeout=5.0,
+            max_response_bytes=8192,
+            max_retries=0,
+            block_private_ips=True,
+            allowed_hosts={norm_host},
+        ) as client:
+            for scheme in ("https", "http"):
+                try:
+                    resp = await client.get(
+                        f"{scheme}://{norm_host}/.well-known/brahmastra-verify.txt",
+                        follow_redirects=False,
+                    )
+                    if resp.status_code == 200 and resp.text:
+                        return resp.text
+                except ValueError:
+                    raise
+                except Exception:
+                    continue
+        return ""
+
+    return asyncio.run(_go())
 
 
 def _bind_oauth_state(state: str, nonce: str) -> None:
@@ -277,21 +427,26 @@ class BrahmastraApiHandler(BaseHTTPRequestHandler):
             return fwd
         return str(self.client_address[0]) if self.client_address else "unknown"
 
-    def _authenticate_api_caller(self) -> tuple[bool, bool, str]:
-        """Return (authenticated, is_trusted_service_key, identity_key)."""
+    def _authenticate_api_caller(self) -> tuple[bool, bool, str, str]:
+        """Return (authenticated, is_trusted_service_key, identity_key, uid)."""
         expected_key = os.environ.get("BRAHMASTRA_API_KEY", "").strip()
         auth_hdr = self.headers.get("Authorization", "")
         api_key_hdr = self.headers.get("X-API-Key", "").strip()
-        candidate = api_key_hdr
-        if not candidate and auth_hdr.lower().startswith("bearer "):
-            candidate = auth_hdr[7:].strip()
-        if expected_key and candidate and hmac.compare_digest(expected_key, candidate):
-            return True, True, f"apikey:{_sha256_hex(candidate)[:12]}"
-        sid, sess = self._get_session()
-        if sess and sid:
-            viewer = (sess.get("viewer") or {}).get("login") or sid[:12]
-            return True, False, f"session:{viewer}"
-        return False, False, f"ip:{self._client_ip()}"
+        fb_hdr = self.headers.get("X-Firebase-Token", "").strip()
+
+        bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+        key_candidate = api_key_hdr or bearer
+        if expected_key and key_candidate and hmac.compare_digest(expected_key, key_candidate):
+            return True, True, f"apikey:{_sha256_hex(key_candidate)[:12]}", "__service__"
+
+        fb_candidate = fb_hdr or bearer
+        if fb_candidate:
+            fb_user = verify_firebase_id_token(fb_candidate)
+            if fb_user:
+                uid = fb_user["uid"]
+                return True, False, f"fb:{uid}", uid
+
+        return False, False, f"ip:{self._client_ip()}", ""
 
     def _enforce_rate_limit(self, bucket: str, key: str, env_var: str, default_limit: int) -> bool:
         try:
@@ -416,7 +571,42 @@ class BrahmastraApiHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/api/domains/challenge":
+            authenticated, _, identity, uid = self._authenticate_api_caller()
+            if not authenticated:
+                self._send_json(401, {"error": "Valid Firebase ID token is required."})
+                return
+            if not self._enforce_rate_limit("domain_challenge", identity, "BRAHMASTRA_DOMAIN_RATE_LIMIT", 20):
+                return
+            qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+            raw_domain = (qs.get("domain") or [""])[0].strip().lower()
+            parsed_dom = urllib.parse.urlparse(
+                raw_domain if "://" in raw_domain else f"https://{raw_domain}"
+            )
+            hostname = (parsed_dom.hostname or "").strip().lower().rstrip(".")
+            if not hostname or "." not in hostname:
+                self._send_json(400, {"error": "Provide a valid domain name (e.g. ?domain=example.com)."})
+                return
+            token = _domain_challenge_token(uid, hostname)
+            self._send_json(
+                200,
+                {
+                    "domain": hostname,
+                    "token": token,
+                    "verifyUrl": f"https://{hostname}/.well-known/brahmastra-verify.txt",
+                    "verified": _is_domain_verified_for_user(uid, hostname),
+                    "instructions": (
+                        f"Host the exact text '{token}' at "
+                        f"https://{hostname}/.well-known/brahmastra-verify.txt, "
+                        "then call POST /api/domains/verify with {\"domain\": \"" + hostname + "\"}."
+                    ),
+                },
+            )
+            return
+
         if path == "/api/github/auth/url":
+            if not self._enforce_rate_limit("oauth_start", f"ip:{self._client_ip()}", "BRAHMASTRA_OAUTH_RATE_LIMIT", 15):
+                return
             client = _get_oauth_client(self.headers)
             redirect_uri = _get_redirect_uri(self.headers)
             if not client:
@@ -597,8 +787,49 @@ class BrahmastraApiHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True}, extra_headers=[self._session_cookie_header("", 0)])
             return
 
+        if path == "/api/domains/verify":
+            authenticated, _, identity, uid = self._authenticate_api_caller()
+            if not authenticated:
+                self._send_json(401, {"error": "Valid Firebase ID token is required."})
+                return
+            if not self._enforce_rate_limit("domain_verify", identity, "BRAHMASTRA_DOMAIN_RATE_LIMIT", 10):
+                return
+            raw_domain = str(body.get("domain") or body.get("url") or "").strip().lower()
+            parsed_dom = urllib.parse.urlparse(
+                raw_domain if "://" in raw_domain else f"https://{raw_domain}"
+            )
+            hostname = (parsed_dom.hostname or "").strip().lower().rstrip(".")
+            if not hostname or "." not in hostname:
+                self._send_json(400, {"error": "Provide a valid domain name."})
+                return
+            expected = _domain_challenge_token(uid, hostname)
+            try:
+                content = _fetch_well_known_token(hostname)
+            except ValueError as exc:
+                self._send_json(403, {"error": str(exc)})
+                return
+            if expected not in content:
+                self._send_json(
+                    403,
+                    {
+                        "verified": False,
+                        "error": (
+                            f"Verification token not found at https://{hostname}/.well-known/brahmastra-verify.txt. "
+                            "Fetch your challenge token from GET /api/domains/challenge first."
+                        ),
+                    },
+                )
+                return
+            _record_verified_domain(uid, hostname)
+            self._send_json(200, {"verified": True, "domain": hostname})
+            return
+
         if path == "/api/scan/code":
-            if not self._enforce_rate_limit("scan_code", f"ip:{self._client_ip()}", "BRAHMASTRA_CODE_RATE_LIMIT", 20):
+            authenticated, _, identity, _ = self._authenticate_api_caller()
+            if not authenticated:
+                self._send_json(401, {"error": "Authentication (Firebase ID token) is required to upload or scan code."})
+                return
+            if not self._enforce_rate_limit("scan_code", identity, "BRAHMASTRA_CODE_RATE_LIMIT", 20):
                 return
             files = body.get("files")
             if not isinstance(files, list) or not files:
@@ -632,33 +863,26 @@ class BrahmastraApiHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/github/scan":
-            if body.get("confirm_ownership") is not True:
-                self._send_json(
-                    400,
-                    {"error": "Explicit permission confirmation (confirm_ownership: true) is required."},
-                )
+            authenticated, _, identity, _ = self._authenticate_api_caller()
+            if not authenticated:
+                self._send_json(401, {"error": "Authentication (Firebase ID token) is required for GitHub scans."})
+                return
+            if not self._enforce_rate_limit("github_scan", identity, "BRAHMASTRA_GITHUB_RATE_LIMIT", 10):
                 return
             repo_spec = str(body.get("full_name") or body.get("repo") or "").strip()
             ref = str(body["ref"]).strip() if body.get("ref") else None
-            auth_hdr = self.headers.get("Authorization", "")
-            tok: str | None = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else None
+            # Caller GitHub token comes ONLY from X-GitHub-Token header or caller's own OAuth session.
+            # Never fall back to server GITHUB_TOKEN / GH_TOKEN environment variables.
+            tok: str | None = self.headers.get("X-GitHub-Token", "").strip() or None
             if not tok:
                 _, sess = self._get_session()
                 if sess:
                     tok = sess["token"].access_token
-            # Never fall back to server GITHUB_TOKEN / GH_TOKEN for API callers.
             if not tok:
                 self._send_json(
                     401,
-                    {"error": "A caller-supplied GitHub token or authenticated session is required."},
+                    {"error": "A caller-supplied GitHub token (X-GitHub-Token) or connected GitHub OAuth session is required."},
                 )
-                return
-            if not self._enforce_rate_limit(
-                "github_scan",
-                f"tok:{_sha256_hex(tok)[:12]}",
-                "BRAHMASTRA_GITHUB_RATE_LIMIT",
-                10,
-            ):
                 return
             try:
                 with clone_github_repo_snapshot(repo_spec, ref=ref, token=tok) as snap:
@@ -671,38 +895,63 @@ class BrahmastraApiHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/backend/scan/live":
-            authenticated, is_trusted, identity = self._authenticate_api_caller()
+            from scanner.http_client import resolve_and_validate_host
+
+            authenticated, is_trusted, identity, uid = self._authenticate_api_caller()
             if not authenticated:
-                self._send_json(401, {"error": "Authentication is required for live scans."})
+                self._send_json(401, {"error": "Authentication (Firebase ID token) is required for live scans."})
                 return
             if not self._enforce_rate_limit("scan_live", identity, "BRAHMASTRA_LIVE_RATE_LIMIT", 5):
-                return
-            if body.get("confirm_ownership") is not True:
-                self._send_json(
-                    400,
-                    {"error": "Explicit ownership confirmation (confirm_ownership: true) is required."},
-                )
                 return
             url = str(body.get("url", "")).strip()
             parsed_url = urllib.parse.urlparse(url)
             if parsed_url.scheme not in ("http", "https") or not parsed_url.hostname:
                 self._send_json(400, {"error": "Only valid http:// and https:// URLs are supported."})
                 return
-            hostname = parsed_url.hostname.lower()
-            if not _is_target_allowed_server_side(hostname):
+            hostname = parsed_url.hostname.lower().rstrip(".")
+            port = parsed_url.port or (443 if parsed_url.scheme == "https" else 80)
+
+            # Fail fast before starting ScanEngine: block loopback, private, link-local, CGNAT & metadata targets.
+            try:
+                resolve_and_validate_host(hostname, port)
+            except ValueError as exc:
+                self._send_json(403, {"error": str(exc)})
+                return
+
+            user_verified = _is_domain_verified_for_user(uid, hostname)
+            allowlisted_service = is_trusted and _is_target_allowed_server_side(hostname)
+            allowlisted_any = _is_target_allowed_server_side(hostname)
+
+            # confirm_ownership: true alone NEVER proves ownership.
+            if not (user_verified or allowlisted_service or allowlisted_any):
                 self._send_json(
                     403,
                     {
                         "error": (
-                            f"Target ownership could not be verified server-side for '{hostname}'. "
-                            "Add the host to BRAHMASTRA_ALLOWED_TARGETS."
+                            f"Domain ownership has not been verified for '{hostname}'. "
+                            "Prove ownership via GET /api/domains/challenge and POST /api/domains/verify "
+                            "(or configure BRAHMASTRA_ALLOWED_TARGETS on the server)."
                         )
                     },
                 )
                 return
-            # Untrusted callers can only run passive scans scoped strictly to the target hostname.
+
+            requested_active = body.get("active_mode") is True
+            can_run_active = user_verified or allowlisted_service
+            if requested_active and not can_run_active:
+                self._send_json(
+                    403,
+                    {
+                        "error": (
+                            f"Active scans are only permitted on domains you have proved you own. "
+                            f"Verify '{hostname}' via GET /api/domains/challenge and POST /api/domains/verify first."
+                        )
+                    },
+                )
+                return
+
             if is_trusted:
-                active_mode = body.get("active_mode") is True
+                active_mode = requested_active
                 oob_enabled = body.get("oob") is True
                 raw_scopes = body.get("scope_hosts")
                 scope_hosts = (
@@ -711,7 +960,7 @@ class BrahmastraApiHandler(BaseHTTPRequestHandler):
                     else [hostname]
                 ) or [hostname]
             else:
-                active_mode = False
+                active_mode = requested_active and user_verified
                 oob_enabled = False
                 scope_hosts = [hostname]
             ctx = ScanContext(

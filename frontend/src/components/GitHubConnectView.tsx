@@ -19,6 +19,7 @@ import {
   Unlock,
 } from "lucide-react";
 import { Finding, ScanReport, Severity } from "@/src/types/scanner";
+import { useFirebaseAuth } from "@/src/components/FirebaseProvider";
 import { cn } from "@/src/lib/utils";
 
 interface GitHubViewer {
@@ -86,6 +87,7 @@ export function GitHubConnectView({
   onOpenFullReport?: (report: ScanReport) => void;
 }) {
   const prefersReduced = useReducedMotion();
+  const { user: firebaseUser } = useFirebaseAuth();
 
   const [checking, setChecking] = useState(true);
   const [configured, setConfigured] = useState(true);
@@ -299,20 +301,27 @@ export function GitHubConnectView({
 
   const handleRunScan = async () => {
     if (!selectedRepo || !confirmOwnership) return;
+    if (!firebaseUser) {
+      setScanError("Please sign in with Google before scanning a repository.");
+      return;
+    }
     setScanning(true);
     setScanError(null);
     setReport(null);
     setExpandedIds(new Set());
 
     try {
+      const idToken = await firebaseUser.getIdToken();
       const res = await fetch("/api/github/scan", {
         method: "POST",
         credentials: "include",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-Firebase-Token": idToken,
+        },
         body: JSON.stringify({
           full_name: selectedRepo.full_name,
           ref: selectedRepo.default_branch,
-          confirm_ownership: true,
         }),
       });
       const data = (await res.json().catch(() => ({}))) as {

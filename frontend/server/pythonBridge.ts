@@ -289,15 +289,20 @@ export async function runPythonGitHubScan(opts: {
   token: string;
   fullName: string;
   ref?: string;
+  firebaseIdToken?: string;
 }): Promise<ServerScanReport> {
   const startedAt = Date.now();
   if (REMOTE_BACKEND_URL) {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "X-GitHub-Token": opts.token,
+    };
+    if (opts.firebaseIdToken) {
+      headers["X-Firebase-Token"] = opts.firebaseIdToken;
+    }
     const remote = await fetchRemoteJson(`${REMOTE_BACKEND_URL}/api/github/scan`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${opts.token}`,
-      },
+      headers,
       body: JSON.stringify({
         full_name: opts.fullName,
         ref: opts.ref,

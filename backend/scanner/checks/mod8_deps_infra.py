@@ -212,8 +212,13 @@ class DepsAndInfraCheck(BaseCheck):
             port = parsed.port or 443
             if parsed.scheme == "https" and host:
                 try:
+                    connect_host = host
+                    if ctx.block_private_ips:
+                        from ..http_client import resolve_and_validate_host
+
+                        connect_host = resolve_and_validate_host(host, port)
                     tls_ctx = ssl.create_default_context()
-                    with socket.create_connection((host, port), timeout=ctx.timeout) as sock:
+                    with socket.create_connection((connect_host, port), timeout=ctx.timeout) as sock:
                         with tls_ctx.wrap_socket(sock, server_hostname=host) as ssock:
                             proto = ssock.version() or ""
                             cipher_info = ssock.cipher()

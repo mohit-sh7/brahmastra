@@ -118,20 +118,23 @@ class TestApiServerSecurityFixes(unittest.TestCase):
 
     # Item 1: /api/backend/scan/live verifies target ownership server-side
     def test_scan_live_rejects_unverified_target(self):
-        status, _, body = _raw_http(
-            self.srv.base_url,
-            "POST",
-            "/api/backend/scan/live",
-            headers={"Authorization": "Bearer secret-api-key-12345"},
-            body={"url": "https://not-owned.example.test", "confirm_ownership": True},
-        )
+        with mock.patch("scanner.http_client.resolve_and_validate_host", return_value="93.184.216.34"):
+            status, _, body = _raw_http(
+                self.srv.base_url,
+                "POST",
+                "/api/backend/scan/live",
+                headers={"Authorization": "Bearer secret-api-key-12345"},
+                body={"url": "https://not-owned.example.test", "confirm_ownership": True},
+            )
         self.assertEqual(status, 403)
         self.assertIn("ownership", body.lower())
 
     # Item 1: /api/backend/scan/live enforces rate limits
     def test_scan_live_rate_limit(self):
         with mock.patch.dict(os.environ, {"BRAHMASTRA_LIVE_RATE_LIMIT": "2"}):
-            with mock.patch.object(api_server, "ScanEngine") as mock_engine:
+            with mock.patch.object(api_server, "ScanEngine") as mock_engine, mock.patch(
+                "scanner.http_client.resolve_and_validate_host", return_value="93.184.216.34"
+            ):
                 fake_result = mock.MagicMock()
                 fake_result.to_dict.return_value = {"findings": [], "executive_summary": {}}
                 mock_engine.return_value.run = mock.AsyncMock(return_value=fake_result)
@@ -148,31 +151,35 @@ class TestApiServerSecurityFixes(unittest.TestCase):
                 self.assertEqual(statuses[:2], [200, 200])
                 self.assertEqual(statuses[2], 429)
 
-    # Item 1: untrusted session user cannot enable active_mode, oob, or custom scope_hosts
-    def test_scan_live_ignores_privileged_flags_for_untrusted_user(self):
+    # Item 1: /api/backend/scan/live rejects GitHub cookie alone (requires Firebase ID token)
+    def test_scan_live_rejects_github_cookie_without_firebase_token(self):
         sid = "session-untrusted-1"
         api_server._SESSIONS[sid] = {
             "token": OAuthToken(access_token="gho_user_session_tok"),
             "viewer": {"login": "alice"},
             "expires_at": 9999999999.0,
         }
-        captured_ctx = {}
+        st, _, _ = _raw_http(
+            self.srv.base_url,
+            "POST",
+            "/api/backend/scan/live",
+            headers={"Cookie": f"{api_server.SESSION_COOKIE}={sid}"},
+            body={"url": "https://allowed.example.test", "confirm_ownership": True},
+        )
+        self.assertEqual(st, 401)
 
-        async def fake_run(ctx):
-            captured_ctx["active_mode"] = ctx.active_mode
-            captured_ctx["oob_enabled"] = ctx.oob_enabled
-            captured_ctx["scope_hosts"] = ctx.scope_hosts
-            res = mock.MagicMock()
-            res.to_dict.return_value = {"findings": [], "executive_summary": {}}
-            return res
-
-        with mock.patch.object(api_server, "ScanEngine") as mock_engine:
-            mock_engine.return_value.run = fake_run
-            st, _, _ = _raw_http(
+    # Item 1 & 3: Firebase user cannot run active_mode on unverified domain even with confirm_ownership: true
+    def test_scan_live_blocks_active_mode_until_domain_verified(self):
+        fake_fb_user = {"uid": "uid-alice", "email": "alice@example.test", "email_verified": True}
+        with mock.patch.object(api_server, "verify_firebase_id_token", return_value=fake_fb_user), mock.patch(
+            "scanner.http_client.resolve_and_validate_host", return_value="93.184.216.34"
+        ):
+            # Active scan on allowlisted domain without domain proof -> 403
+            st_unverified, _, body = _raw_http(
                 self.srv.base_url,
                 "POST",
                 "/api/backend/scan/live",
-                headers={"Cookie": f"{api_server.SESSION_COOKIE}={sid}"},
+                headers={"X-Firebase-Token": "header.payload.sig"},
                 body={
                     "url": "https://allowed.example.test",
                     "confirm_ownership": True,
@@ -181,10 +188,85 @@ class TestApiServerSecurityFixes(unittest.TestCase):
                     "scope_hosts": ["evil.example.test"],
                 },
             )
-        self.assertEqual(st, 200)
-        self.assertFalse(captured_ctx["active_mode"])
-        self.assertFalse(captured_ctx["oob_enabled"])
-        self.assertEqual(captured_ctx["scope_hosts"], ["allowed.example.test"])
+            self.assertEqual(st_unverified, 403)
+            self.assertIn("proved you own", body.lower())
+
+            # Complete domain challenge + verification flow
+            ch_st, _, ch_body = _raw_http(
+                self.srv.base_url,
+                "GET",
+                "/api/domains/challenge?domain=owned.example.test",
+                headers={"X-Firebase-Token": "header.payload.sig"},
+            )
+            self.assertEqual(ch_st, 200)
+            token = json.loads(ch_body)["token"]
+
+            with mock.patch.object(api_server, "_fetch_well_known_token", return_value=token):
+                ver_st, _, ver_body = _raw_http(
+                    self.srv.base_url,
+                    "POST",
+                    "/api/domains/verify",
+                    headers={"X-Firebase-Token": "header.payload.sig"},
+                    body={"domain": "owned.example.test"},
+                )
+            self.assertEqual(ver_st, 200)
+            self.assertTrue(json.loads(ver_body)["verified"])
+
+            # Now active scan succeeds on owned.example.test, but oob/scope_hosts stay locked!
+            captured_ctx = {}
+
+            async def fake_run(ctx):
+                captured_ctx["active_mode"] = ctx.active_mode
+                captured_ctx["oob_enabled"] = ctx.oob_enabled
+                captured_ctx["scope_hosts"] = ctx.scope_hosts
+                captured_ctx["block_private_ips"] = ctx.block_private_ips
+                res = mock.MagicMock()
+                res.to_dict.return_value = {"findings": [], "executive_summary": {}}
+                return res
+
+            with mock.patch.object(api_server, "ScanEngine") as mock_engine:
+                mock_engine.return_value.run = fake_run
+                st_ok, _, _ = _raw_http(
+                    self.srv.base_url,
+                    "POST",
+                    "/api/backend/scan/live",
+                    headers={"X-Firebase-Token": "header.payload.sig"},
+                    body={
+                        "url": "https://owned.example.test",
+                        "active_mode": True,
+                        "oob": True,
+                        "scope_hosts": ["evil.example.test"],
+                    },
+                )
+            self.assertEqual(st_ok, 200)
+            self.assertTrue(captured_ctx["active_mode"])
+            self.assertFalse(captured_ctx["oob_enabled"])
+            self.assertEqual(captured_ctx["scope_hosts"], ["owned.example.test"])
+            self.assertTrue(captured_ctx["block_private_ips"])
+
+    # Item 2: /api/backend/scan/live blocks loopback, private, and cloud metadata before starting ScanEngine
+    def test_scan_live_blocks_internal_and_metadata_targets(self):
+        fake_fb_user = {"uid": "uid-bob", "email": "bob@example.test", "email_verified": True}
+        with mock.patch.object(api_server, "verify_firebase_id_token", return_value=fake_fb_user), mock.patch.object(
+            api_server, "ScanEngine"
+        ) as mock_engine:
+            for target in (
+                "http://127.0.0.1:8080",
+                "http://localhost:8080",
+                "http://10.0.0.1",
+                "http://169.254.169.254/latest/meta-data/",
+                "http://metadata.google.internal/computeMetadata/v1/",
+            ):
+                with self.subTest(target=target):
+                    st, _, _ = _raw_http(
+                        self.srv.base_url,
+                        "POST",
+                        "/api/backend/scan/live",
+                        headers={"X-Firebase-Token": "header.payload.sig"},
+                        body={"url": target, "confirm_ownership": True, "active_mode": True},
+                    )
+                    self.assertEqual(st, 403)
+            mock_engine.assert_not_called()
 
     # Item 3: /api/github/scan must NEVER fall back to server GITHUB_TOKEN / GH_TOKEN
     def test_github_scan_never_uses_server_github_token(self):
@@ -254,9 +336,21 @@ class TestApiServerSecurityFixes(unittest.TestCase):
         html_err = api_server._render_oauth_callback_html(False, "denied")
         self.assertIn('"OAUTH_AUTH_ERROR"', html_err)
 
-    # Item 9: /api/scan/code is rate limited
-    def test_scan_code_rate_limit(self):
-        with mock.patch.dict(os.environ, {"BRAHMASTRA_CODE_RATE_LIMIT": "2"}):
+    # Item 1 & 9: /api/scan/code requires Firebase ID token and is rate limited
+    def test_scan_code_requires_auth_and_rate_limits(self):
+        # Unauthenticated request must return 401
+        unauth_st, _, _ = _raw_http(
+            self.srv.base_url,
+            "POST",
+            "/api/scan/code",
+            body={"files": [{"name": "a.py", "content": "x = 1\n"}]},
+        )
+        self.assertEqual(unauth_st, 401)
+
+        fake_fb_user = {"uid": "uid-coder", "email": "coder@example.test", "email_verified": True}
+        with mock.patch.dict(os.environ, {"BRAHMASTRA_CODE_RATE_LIMIT": "2"}), mock.patch.object(
+            api_server, "verify_firebase_id_token", return_value=fake_fb_user
+        ):
             with mock.patch.object(api_server, "ScanEngine") as mock_engine:
                 fake_result = mock.MagicMock()
                 fake_result.to_dict.return_value = {"findings": [], "executive_summary": {}}
@@ -267,6 +361,7 @@ class TestApiServerSecurityFixes(unittest.TestCase):
                         self.srv.base_url,
                         "POST",
                         "/api/scan/code",
+                        headers={"X-Firebase-Token": "header.payload.sig"},
                         body={"files": [{"name": "a.py", "content": "x = 1\n"}]},
                     )
                     statuses.append(st)

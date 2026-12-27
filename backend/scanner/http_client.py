@@ -98,11 +98,23 @@ def is_blocked_ip(ip_str: str) -> bool:
     )
 
 
+_BLOCKED_METADATA_HOSTS = frozenset({
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata.azure.com",
+})
+
+
 def resolve_and_validate_host(host: str, port: int) -> str:
     """Resolve host and verify every returned IP is public; return the pinned IP string."""
-    norm_host = host.strip().lower().strip("[]")
-    if not norm_host or norm_host == "localhost" or norm_host.endswith(".localhost"):
-        raise ValueError(f"SSRF guard blocked loopback hostname: {host}")
+    norm_host = host.strip().lower().strip("[]").rstrip(".")
+    if (
+        not norm_host
+        or norm_host == "localhost"
+        or norm_host.endswith(".localhost")
+        or norm_host in _BLOCKED_METADATA_HOSTS
+    ):
+        raise ValueError(f"SSRF guard blocked loopback or metadata hostname: {host}")
     try:
         literal = ipaddress.ip_address(norm_host)
         if is_blocked_ip(str(literal)):

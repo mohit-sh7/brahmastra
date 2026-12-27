@@ -1,0 +1,350 @@
+{
+  "entities": {
+    "UserPreferences": {
+      "title": "UserPreferences",
+      "description": "User-scoped scanner preferences including the active baseline scan ID for diff comparisons.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Authenticated Firebase UID owning this preference document."
+        },
+        "baselineScanId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^([a-zA-Z0-9_\\-]+)?$",
+          "description": "Active baseline ScanSummary ID, or empty string when cleared."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when preferences were created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when preferences were last updated."
+        }
+      },
+      "required": ["ownerId", "baselineScanId", "createdAt", "updatedAt"]
+    },
+    "ScanSummary": {
+      "title": "ScanSummary",
+      "description": "Compact metadata and aggregate metrics for a defensive vulnerability scan. Individual findings live in the findings subcollection to stay well under the 1MB document limit.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Authenticated Firebase UID owning this scan."
+        },
+        "scanId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique scan identifier matching the document ID."
+        },
+        "target": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Display label for the scanned target archive, URL, or LLM endpoint."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["drop", "url", "llm"],
+          "description": "Input mode used to perform the scan."
+        },
+        "activeStaging": {
+          "type": "boolean",
+          "description": "Whether active staging checks were authorized and executed."
+        },
+        "oobCanary": {
+          "type": "boolean",
+          "description": "Whether out-of-band canary monitoring was enabled."
+        },
+        "durationMs": {
+          "type": "number",
+          "description": "Total scan duration in milliseconds."
+        },
+        "endpointsCrawled": {
+          "type": "number",
+          "description": "Number of endpoints or entrypoints analyzed."
+        },
+        "filesScanned": {
+          "type": "number",
+          "description": "Number of files or targets analyzed."
+        },
+        "modulesExecuted": {
+          "type": "number",
+          "description": "Number of scanner modules completed (0-13)."
+        },
+        "suppressedCount": {
+          "type": "number",
+          "description": "Count of suppressed findings."
+        },
+        "riskScore": {
+          "type": "number",
+          "description": "Calculated aggregate risk score (0.0 - 10.0)."
+        },
+        "newCount": {
+          "type": "number",
+          "description": "Count of findings marked new relative to baseline."
+        },
+        "openCount": {
+          "type": "number",
+          "description": "Count of findings still open relative to baseline."
+        },
+        "fixedCount": {
+          "type": "number",
+          "description": "Count of baseline findings resolved in this scan."
+        },
+        "findingsCount": {
+          "type": "number",
+          "description": "Total non-fixed findings stored in the subcollection."
+        },
+        "criticalCount": {
+          "type": "number",
+          "description": "Active critical severity findings count."
+        },
+        "highCount": {
+          "type": "number",
+          "description": "Active high severity findings count."
+        },
+        "ignoreRules": {
+          "type": "array",
+          "description": "Bounded list (max 50 entries) of .brahmastraignore rules applied during the scan."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the scan record was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the scan summary was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "scanId",
+        "target",
+        "mode",
+        "activeStaging",
+        "oobCanary",
+        "durationMs",
+        "endpointsCrawled",
+        "filesScanned",
+        "modulesExecuted",
+        "suppressedCount",
+        "riskScore",
+        "newCount",
+        "openCount",
+        "fixedCount",
+        "findingsCount",
+        "criticalCount",
+        "highCount",
+        "ignoreRules",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ScanFinding": {
+      "title": "ScanFinding",
+      "description": "Individual redacted vulnerability finding scoped beneath its parent ScanSummary.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Authenticated Firebase UID owning this finding."
+        },
+        "scanId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent scan ID matching the path wildcard."
+        },
+        "findingId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique finding document ID matching fingerprint."
+        },
+        "fingerprint": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Deterministic finding fingerprint."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240,
+          "description": "Short finding title."
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["critical", "high", "medium", "low"],
+          "description": "Normalized severity rating."
+        },
+        "cvssScore": {
+          "type": "number",
+          "description": "CVSS 3.1 base score (0.0 - 10.0)."
+        },
+        "cvssVector": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "CVSS 3.1 vector string."
+        },
+        "confidence": {
+          "type": "string",
+          "enum": ["confirmed", "high", "medium", "low"],
+          "description": "Detection confidence level."
+        },
+        "moduleId": {
+          "type": "string",
+          "maxLength": 16,
+          "pattern": "^MOD-[0-9]{2}$",
+          "description": "Module identifier (MOD-00 through MOD-12)."
+        },
+        "moduleName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Module short name."
+        },
+        "cwe": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "CWE identifier."
+        },
+        "owasp": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "OWASP category label."
+        },
+        "llmTag": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Optional OWASP LLM Top 10 tag."
+        },
+        "location": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Affected file path or endpoint."
+        },
+        "line": {
+          "type": "number",
+          "description": "Optional source line number."
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 1200,
+          "description": "Redacted finding description."
+        },
+        "remediation": {
+          "type": "string",
+          "maxLength": 1200,
+          "description": "Remediation guidance."
+        },
+        "patchExample": {
+          "type": "string",
+          "maxLength": 1500,
+          "description": "Optional remediation patch snippet."
+        },
+        "proofRequest": {
+          "type": "string",
+          "maxLength": 1500,
+          "description": "Optional redacted request proof."
+        },
+        "proofResponse": {
+          "type": "string",
+          "maxLength": 1500,
+          "description": "Optional redacted response or matched code snippet."
+        },
+        "sourceFile": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Optional source file name."
+        },
+        "suppressed": {
+          "type": "boolean",
+          "description": "Whether the finding is suppressed by the user."
+        },
+        "baselineStatus": {
+          "type": "string",
+          "enum": ["new", "open", "fixed"],
+          "description": "Status relative to the active baseline."
+        },
+        "evidenceSource": {
+          "type": "string",
+          "enum": ["static", "report", "passive-http", "heuristic"],
+          "description": "Origin of the finding evidence."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the finding was stored."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the finding was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "scanId",
+        "findingId",
+        "fingerprint",
+        "title",
+        "severity",
+        "cvssScore",
+        "cvssVector",
+        "confidence",
+        "moduleId",
+        "moduleName",
+        "cwe",
+        "owasp",
+        "location",
+        "description",
+        "remediation",
+        "suppressed",
+        "baselineStatus",
+        "evidenceSource",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/settings/{settingId}": {
+      "schema": {
+        "$ref": "#/entities/UserPreferences"
+      },
+      "description": "Private user settings (currently only the fixed document ID 'preferences') storing the active baseline scan reference."
+    },
+    "/users/{userId}/scans/{scanId}": {
+      "schema": {
+        "$ref": "#/entities/ScanSummary"
+      },
+      "description": "User-isolated scan summaries with aggregate severity and baseline diff counts."
+    },
+    "/users/{userId}/scans/{scanId}/findings/{findingId}": {
+      "schema": {
+        "$ref": "#/entities/ScanFinding"
+      },
+      "description": "Subcollection of redacted findings belonging to a specific user scan."
+    }
+  }
+}

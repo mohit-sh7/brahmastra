@@ -1,0 +1,116 @@
+/**
+ * Firestore Security Rules TDD Specification ("Dirty Dozen" Payloads)
+ *
+ * Execute locally against the Firebase Emulator Suite once
+ * `@firebase/rules-unit-testing` and `vitest`/`jest` are installed:
+ *   firebase emulators:exec --only firestore "npx vitest run firestore.rules.test.ts"
+ */
+
+export const DIRTY_DOZEN_CASES = [
+  {
+    id: 1,
+    name: "Cross-user get on /users/userA/scans/SCAN-1",
+    actor: { uid: "userB", email_verified: true },
+    op: "get",
+    path: "users/userA/scans/SCAN-1",
+    expected: "PERMISSION_DENIED",
+  },
+  {
+    id: 2,
+    name: "Owner spoofing on create",
+    actor: { uid: "userA", email_verified: true },
+    op: "create",
+    path: "users/userA/scans/SCAN-2",
+    payload: { ownerId: "userB", scanId: "SCAN-2", target: "spoof.zip" },
+    expected: "PERMISSION_DENIED",
+  },
+  {
+    id: 3,
+    name: "Unverified email write",
+    actor: { uid: "userA", email_verified: false },
+    op: "create",
+    path: "users/userA/settings/preferences",
+    payload: { ownerId: "userA", baselineScanId: "" },
+    expected: "PERMISSION_DENIED",
+  },
+  {
+    id: 4,
+    name: "Shadow field injection (isAdmin: true)",
+    actor: { uid: "userA", email_verified: true },
+    op: "create",
+    path: "users/userA/settings/preferences",
+    payload: { ownerId: "userA", baselineScanId: "", isAdmin: true },
+    expected: "PERMISSION_DENIED",
+  },
+  {
+    id: 5,
+    name: "ID poisoning with >128 chars / invalid symbols",
+    actor: { uid: "userA", email_verified: true },
+    op: "create",
+    path: `users/userA/scans/${"x".repeat(130)}!`,
+    payload: { ownerId: "userA" },
+    expected: "PERMISSION_DENIED",
+  },
+  {
+    id: 6,
+    name: "Orphaned finding without parent scan",
+    actor: { uid: "userA", email_verified: true },
+    op: "create",
+    path: "users/userA/scans/MISSING-SCAN/findings/bm-001",
+    payload: { ownerId: "userA", scanId: "MISSING-SCAN", findingId: "bm-001" },
+    expected: "PERMISSION_DENIED",
+  },
+  {
+    id: 7,
+    name: "Client-forged createdAt timestamp",
+    actor: { uid: "userA", email_verified: true },
+    op: "create",
+    path: "users/userA/scans/SCAN-4",
+    payload: { ownerId: "userA", scanId: "SCAN-4", createdAt: "2020-01-01T00:00:00Z" },
+    expected: "PERMISSION_DENIED",
+  },
+  {
+    id: 8,
+    name: "Immutable field mutation on scan summary",
+    actor: { uid: "userA", email_verified: true },
+    op: "update",
+    path: "users/userA/scans/SCAN-1",
+    payload: { target: "tampered.zip", ownerId: "userB" },
+    expected: "PERMISSION_DENIED",
+  },
+  {
+    id: 9,
+    name: "Value poisoning on finding.suppressed (string instead of boolean)",
+    actor: { uid: "userA", email_verified: true },
+    op: "update",
+    path: "users/userA/scans/SCAN-1/findings/bm-abc",
+    payload: { suppressed: "yes" },
+    expected: "PERMISSION_DENIED",
+  },
+  {
+    id: 10,
+    name: "Unbounded ignoreRules list (> 50 items)",
+    actor: { uid: "userA", email_verified: true },
+    op: "create",
+    path: "users/userA/scans/SCAN-5",
+    payload: { ignoreRules: Array.from({ length: 51 }, (_, i) => `rule-${i}`) },
+    expected: "PERMISSION_DENIED",
+  },
+  {
+    id: 11,
+    name: "Invalid enum & out-of-range CVSS score",
+    actor: { uid: "userA", email_verified: true },
+    op: "create",
+    path: "users/userA/scans/SCAN-6/findings/bm-bad",
+    payload: { severity: "apocalyptic", cvssScore: 99 },
+    expected: "PERMISSION_DENIED",
+  },
+  {
+    id: 12,
+    name: "Cross-user list query scraping scan history",
+    actor: { uid: "userB", email_verified: true },
+    op: "list",
+    path: "users/userA/scans",
+    expected: "PERMISSION_DENIED",
+  },
+] as const;

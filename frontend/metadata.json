@@ -1,0 +1,6 @@
+{
+  "name": "BRAHMASTRA",
+  "description": "Defensive full-spectrum vulnerability scanner covering OWASP Top 10, CWE, CVSS 3.1, OWASP LLM Top 10, SAST, IaC, SCA, API, SSRF/OOB, and Firestore Rules.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -277,10 +277,11 @@ class TestSecurityHardening(unittest.TestCase):
         dockerfile = (PROJECT_ROOT / "Dockerfile").read_text(encoding="utf-8")
         self.assertRegex(dockerfile, re.compile(r"^\s*USER\s+(?!root\b)\S+", re.M | re.I))
 
-        compose = (PROJECT_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+        repo_root = PROJECT_ROOT.parent
+        compose = (repo_root / "docker-compose.yml").read_text(encoding="utf-8")
         self.assertIn('"127.0.0.1:8080:8080"', compose)
 
-        ci = (PROJECT_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        ci = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertIn("permissions:", ci)
         self.assertIn("contents: read", ci)
         uses_lines = re.findall(r"uses:\s*(\S+)", ci)
@@ -402,7 +403,7 @@ class TestSecurityHardening(unittest.TestCase):
             self.assertNotIn(raw_aws, out)
 
         # Item 5: compose sets DEMO_BIND_HOST=0.0.0.0 while binding host port to 127.0.0.1
-        compose = (PROJECT_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+        compose = (PROJECT_ROOT.parent / "docker-compose.yml").read_text(encoding="utf-8")
         self.assertIn("DEMO_BIND_HOST=0.0.0.0", compose)
         self.assertIn('"127.0.0.1:8080:8080"', compose)
 

@@ -1,0 +1,294 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Hardened Global Helpers
+    // -------------------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidShortId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 64
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidOptionalString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isValidOptionalNumber(data, key, minVal, maxVal) {
+      return !(key in data) || (data[key] is number && data[key] >= minVal && data[key] <= maxVal);
+    }
+
+    function isValidBoundedStringList(arr, maxItems, maxItemLen) {
+      return arr is list
+        && arr.size() <= maxItems
+        && (arr.size() == 0 || (arr[0] is string && arr[0].size() <= maxItemLen));
+    }
+
+    // -------------------------------------------------------------------------
+    // Validation Blueprints (Synchronized verbatim with firebase-blueprint.json)
+    // -------------------------------------------------------------------------
+    function isValidUserPreferences(data, userId) {
+      return data.keys().hasAll(['ownerId', 'baselineScanId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'baselineScanId', 'createdAt', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.baselineScanId is string
+        && data.baselineScanId.size() <= 64
+        && data.baselineScanId.matches('^([a-zA-Z0-9_\\-]+)?$')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidScanSummary(data, userId, scanId) {
+      return data.keys().hasAll([
+          'ownerId', 'scanId', 'target', 'mode', 'activeStaging', 'oobCanary',
+          'durationMs', 'endpointsCrawled', 'filesScanned', 'modulesExecuted',
+          'suppressedCount', 'riskScore', 'newCount', 'openCount', 'fixedCount',
+          'findingsCount', 'criticalCount', 'highCount', 'ignoreRules',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'scanId', 'target', 'mode', 'activeStaging', 'oobCanary',
+          'durationMs', 'endpointsCrawled', 'filesScanned', 'modulesExecuted',
+          'suppressedCount', 'riskScore', 'newCount', 'openCount', 'fixedCount',
+          'findingsCount', 'criticalCount', 'highCount', 'ignoreRules',
+          'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidShortId(data.scanId)
+        && data.scanId == scanId
+        && data.target is string && data.target.size() >= 1 && data.target.size() <= 256
+        && data.mode is string && data.mode in ['drop', 'url', 'llm']
+        && data.activeStaging is bool
+        && data.oobCanary is bool
+        && data.durationMs is number && data.durationMs >= 0 && data.durationMs <= 86400000
+        && data.endpointsCrawled is number && data.endpointsCrawled >= 0 && data.endpointsCrawled <= 100000
+        && data.filesScanned is number && data.filesScanned >= 0 && data.filesScanned <= 100000
+        && data.modulesExecuted is number && data.modulesExecuted >= 0 && data.modulesExecuted <= 13
+        && data.suppressedCount is number && data.suppressedCount >= 0 && data.suppressedCount <= 1000
+        && data.riskScore is number && data.riskScore >= 0 && data.riskScore <= 10
+        && data.newCount is number && data.newCount >= 0 && data.newCount <= 1000
+        && data.openCount is number && data.openCount >= 0 && data.openCount <= 1000
+        && data.fixedCount is number && data.fixedCount >= 0 && data.fixedCount <= 1000
+        && data.findingsCount is number && data.findingsCount >= 0 && data.findingsCount <= 1000
+        && data.criticalCount is number && data.criticalCount >= 0 && data.criticalCount <= 1000
+        && data.highCount is number && data.highCount >= 0 && data.highCount <= 1000
+        && isValidBoundedStringList(data.ignoreRules, 50, 200)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidScanFinding(data, userId, scanId, findingId) {
+      return data.keys().hasAll([
+          'ownerId', 'scanId', 'findingId', 'fingerprint', 'title', 'severity',
+          'cvssScore', 'cvssVector', 'confidence', 'moduleId', 'moduleName',
+          'cwe', 'owasp', 'location', 'description', 'remediation',
+          'suppressed', 'baselineStatus', 'evidenceSource',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'scanId', 'findingId', 'fingerprint', 'title', 'severity',
+          'cvssScore', 'cvssVector', 'confidence', 'moduleId', 'moduleName',
+          'cwe', 'owasp', 'llmTag', 'location', 'line', 'description',
+          'remediation', 'patchExample', 'proofRequest', 'proofResponse',
+          'sourceFile', 'suppressed', 'baselineStatus', 'evidenceSource',
+          'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidShortId(data.scanId)
+        && data.scanId == scanId
+        && isValidShortId(data.findingId)
+        && data.findingId == findingId
+        && data.fingerprint is string && data.fingerprint.size() >= 1 && data.fingerprint.size() <= 64
+        && data.fingerprint.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 240
+        && data.severity is string && data.severity in ['critical', 'high', 'medium', 'low']
+        && data.cvssScore is number && data.cvssScore >= 0 && data.cvssScore <= 10
+        && data.cvssVector is string && data.cvssVector.size() >= 1 && data.cvssVector.size() <= 120
+        && data.confidence is string && data.confidence in ['confirmed', 'high', 'medium', 'low']
+        && data.moduleId is string && data.moduleId.size() <= 16 && data.moduleId.matches('^MOD-[0-9]{2}$')
+        && data.moduleName is string && data.moduleName.size() >= 1 && data.moduleName.size() <= 64
+        && data.cwe is string && data.cwe.size() >= 1 && data.cwe.size() <= 32
+        && data.owasp is string && data.owasp.size() >= 1 && data.owasp.size() <= 80
+        && isValidOptionalString(data, 'llmTag', 80)
+        && data.location is string && data.location.size() >= 1 && data.location.size() <= 256
+        && isValidOptionalNumber(data, 'line', 0, 10000000)
+        && data.description is string && data.description.size() <= 1200
+        && data.remediation is string && data.remediation.size() <= 1200
+        && isValidOptionalString(data, 'patchExample', 1500)
+        && isValidOptionalString(data, 'proofRequest', 1500)
+        && isValidOptionalString(data, 'proofResponse', 1500)
+        && isValidOptionalString(data, 'sourceFile', 256)
+        && data.suppressed is bool
+        && data.baselineStatus is string && data.baselineStatus in ['new', 'open', 'fixed']
+        && data.evidenceSource is string && data.evidenceSource in ['static', 'report', 'passive-http', 'heuristic']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // /users/{userId}/settings/{settingId}
+    // -------------------------------------------------------------------------
+    match /users/{userId}/settings/{settingId} {
+      allow get: if isOwner(userId)
+        && isValidId(userId)
+        && settingId == 'preferences';
+
+      allow list: if false;
+
+      allow create: if isVerified()
+        && isOwner(userId)
+        && isValidId(userId)
+        && settingId == 'preferences'
+        && isValidUserPreferences(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isOwner(userId)
+        && isValidId(userId)
+        && settingId == 'preferences'
+        && isValidUserPreferences(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['baselineScanId', 'updatedAt']);
+
+      allow delete: if isVerified()
+        && isOwner(userId)
+        && isValidId(userId)
+        && settingId == 'preferences';
+    }
+
+    // -------------------------------------------------------------------------
+    // /users/{userId}/scans/{scanId}
+    // -------------------------------------------------------------------------
+    match /users/{userId}/scans/{scanId} {
+      allow get: if isOwner(userId)
+        && isValidId(userId)
+        && isValidShortId(scanId);
+
+      allow list: if isOwner(userId)
+        && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerified()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidShortId(scanId)
+        && isValidScanSummary(incoming(), userId, scanId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidShortId(scanId)
+        && isValidScanSummary(incoming(), userId, scanId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().scanId == existing().scanId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'suppressedCount', 'riskScore', 'criticalCount', 'highCount', 'updatedAt'
+        ]);
+
+      allow delete: if isVerified()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidShortId(scanId);
+
+      // -----------------------------------------------------------------------
+      // /users/{userId}/scans/{scanId}/findings/{findingId}
+      // -----------------------------------------------------------------------
+      match /findings/{findingId} {
+        allow get: if isOwner(userId)
+          && isValidId(userId)
+          && isValidShortId(scanId)
+          && isValidShortId(findingId);
+
+        allow list: if isOwner(userId)
+          && existing().ownerId == request.auth.uid
+          && existing().scanId == scanId;
+
+        allow create: if isVerified()
+          && isOwner(userId)
+          && isValidId(userId)
+          && isValidShortId(scanId)
+          && isValidShortId(findingId)
+          && isValidScanFinding(incoming(), userId, scanId, findingId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && existsAfter(/databases/$(database)/documents/users/$(userId)/scans/$(scanId))
+          && getAfter(/databases/$(database)/documents/users/$(userId)/scans/$(scanId)).data.ownerId == request.auth.uid;
+
+        allow update: if isVerified()
+          && isOwner(userId)
+          && isValidId(userId)
+          && isValidShortId(scanId)
+          && isValidShortId(findingId)
+          && isValidScanFinding(incoming(), userId, scanId, findingId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().scanId == existing().scanId
+          && incoming().findingId == existing().findingId
+          && incoming().fingerprint == existing().fingerprint
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['suppressed', 'updatedAt'])
+          && exists(/databases/$(database)/documents/users/$(userId)/scans/$(scanId))
+          && get(/databases/$(database)/documents/users/$(userId)/scans/$(scanId)).data.ownerId == request.auth.uid;
+
+        allow delete: if isVerified()
+          && isOwner(userId)
+          && isValidId(userId)
+          && isValidShortId(scanId)
+          && isValidShortId(findingId);
+      }
+    }
+  }
+}

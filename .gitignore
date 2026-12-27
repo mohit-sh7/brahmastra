@@ -1,4 +1,6 @@
-__pycache__/
+frontend/firebase-applet-config.json
+frontend/node_modules/
+frontend/dist/
 *.py[cod]
 *$py.class
 .venv/

@@ -10,12 +10,16 @@
       "destination": "https://brahmastra-backend-846563517201.asia-east1.run.app/api/backend/:path*"
     },
     {
-      "source": "/api/scan/code",
-      "destination": "https://brahmastra-backend-846563517201.asia-east1.run.app/api/scan/code"
+      "source": "/api/github/:path*",
+      "destination": "https://brahmastra-backend-846563517201.asia-east1.run.app/api/github/:path*"
     },
     {
-      "source": "/api/github/scan",
-      "destination": "https://brahmastra-backend-846563517201.asia-east1.run.app/api/github/scan"
+      "source": "/auth/:path*",
+      "destination": "https://brahmastra-backend-846563517201.asia-east1.run.app/auth/:path*"
+    },
+    {
+      "source": "/api/scan/code",
+      "destination": "https://brahmastra-backend-846563517201.asia-east1.run.app/api/scan/code"
     },
     {
       "source": "/((?!api/|auth/).*)",

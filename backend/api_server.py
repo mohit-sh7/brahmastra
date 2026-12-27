@@ -1,13 +1,27 @@
 #!/usr/bin/env python3
-"""Zero-dependency HTTP API server for deploying Brahmastra backend on Cloud Run."""
+"""Zero-dependency HTTP API server for deploying Brahmastra backend on Cloud Run.
+
+Serves both the scanning endpoints (`/health`, `/api/backend/status`, `/api/scan/code`,
+`/api/github/scan`, `/api/backend/scan/live`) and the full GitHub OAuth 2.0 + PKCE
+endpoints (`/api/github/status`, `/api/github/auth/url`, `/auth/github/start`,
+`/auth/callback`, `/api/github/repos`, `/auth/github/disconnect`) backed by
+`scanner/github_oauth.py`.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import os
+import secrets
 import sys
 import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -18,17 +32,116 @@ from scanner.github_connector import (
     clone_github_repo_snapshot,
     resolve_github_token,
 )
+from scanner.github_oauth import (
+    GitHubOAuthClient,
+    GitHubOAuthConfig,
+    GitHubOAuthError,
+    OAuthToken,
+)
 from scanner.models import ScanContext
 from scanner.reporter import redact_sensitive_text, render_json
 
 MAX_BODY_BYTES = 512 * 1024  # 512 KB cap for JSON API requests
+SESSION_COOKIE = "gh_oauth_session"
+SESSION_TTL_SECONDS = 7 * 24 * 60 * 60
+
+_SESSIONS: dict[str, dict[str, Any]] = {}
+_OAUTH_CLIENT: GitHubOAuthClient | None = None
+_OAUTH_CLIENT_KEY: tuple[str, str, str] | None = None
+
+
+def _get_redirect_uri(headers: Any = None) -> str:
+    explicit = os.environ.get("GITHUB_REDIRECT_URI", "").strip()
+    if explicit:
+        return explicit
+    app_url = os.environ.get("APP_URL", "").strip().rstrip("/")
+    if app_url:
+        return f"{app_url}/auth/callback"
+    if headers is not None:
+        host = (headers.get("X-Forwarded-Host") or headers.get("Host") or "").split(",")[0].strip()
+        proto = (headers.get("X-Forwarded-Proto") or "https").split(",")[0].strip()
+        if host:
+            return f"{proto}://{host}/auth/callback"
+    return "http://127.0.0.1:8080/auth/callback"
+
+
+def _get_oauth_client(headers: Any = None) -> GitHubOAuthClient | None:
+    global _OAUTH_CLIENT, _OAUTH_CLIENT_KEY
+    client_id = os.environ.get("GITHUB_CLIENT_ID", "").strip()
+    client_secret = os.environ.get("GITHUB_CLIENT_SECRET", "").strip()
+    if not client_id or not client_secret:
+        return None
+    redirect_uri = _get_redirect_uri(headers)
+    key = (client_id, client_secret, redirect_uri)
+    if _OAUTH_CLIENT is None or _OAUTH_CLIENT_KEY != key:
+        cfg = GitHubOAuthConfig(
+            client_id=client_id,
+            client_secret=client_secret,
+            redirect_uri=redirect_uri,
+        )
+        _OAUTH_CLIENT = GitHubOAuthClient(cfg)
+        _OAUTH_CLIENT_KEY = key
+    return _OAUTH_CLIENT
+
+
+def _render_oauth_callback_html(ok: bool, message: str = "") -> str:
+    safe_msg = html.escape(message)
+    payload = json.dumps({"type": "brahmastra:github_oauth", "ok": ok, "error": message or None})
+    status_title = "GitHub Connected" if ok else "GitHub Authorization Failed"
+    body_text = "Authorization complete. You can close this window." if ok else (safe_msg or "Authorization failed.")
+    return f"""<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>{status_title}</title></head>
+<body style="font-family:system-ui,sans-serif;background:#0b1220;color:#f1f5f9;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0">
+  <div style="text-align:center;max-width:420px;padding:24px;border:1px solid #334155;border-radius:12px;background:#0f172a">
+    <h2 style="margin-top:0">{status_title}</h2>
+    <p style="color:#94a3b8">{body_text}</p>
+  </div>
+  <script>
+    try {{
+      if (window.opener) {{
+        window.opener.postMessage({payload}, "*");
+        setTimeout(() => window.close(), 400);
+      }}
+    }} catch (e) {{}}
+  </script>
+</body>
+</html>"""
 
 
 class BrahmastraApiHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         return
 
-    def _send_json(self, status: int, payload: Any) -> None:
+    def _is_secure(self) -> bool:
+        proto = (self.headers.get("X-Forwarded-Proto") or "").lower()
+        return "https" in proto
+
+    def _cookie_value(self, name: str) -> str | None:
+        raw = self.headers.get("Cookie", "")
+        if not raw:
+            return None
+        jar = SimpleCookie()
+        try:
+            jar.load(raw)
+        except Exception:
+            return None
+        morsel = jar.get(name)
+        return morsel.value if morsel else None
+
+    def _get_session(self) -> tuple[str | None, dict[str, Any] | None]:
+        sid = self._cookie_value(SESSION_COOKIE)
+        if not sid:
+            return None, None
+        entry = _SESSIONS.get(sid)
+        if not entry:
+            return sid, None
+        if entry["expires_at"] <= time.time():
+            _SESSIONS.pop(sid, None)
+            return sid, None
+        return sid, entry
+
+    def _send_json(self, status: int, payload: Any, extra_headers: list[tuple[str, str]] | None = None) -> None:
         raw = (payload if isinstance(payload, str) else json.dumps(payload, indent=2)).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -36,8 +149,25 @@ class BrahmastraApiHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
+        for k, v in (extra_headers or []):
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(raw)
+
+    def _send_html(self, status: int, body: str, extra_headers: list[tuple[str, str]] | None = None) -> None:
+        raw = body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for k, v in (extra_headers or []):
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _session_cookie_header(self, sid: str, max_age: int) -> tuple[str, str]:
+        secure = "; Secure" if self._is_secure() else ""
+        return ("Set-Cookie", f"{SESSION_COOKIE}={sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}")
 
     def _read_json(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0") or "0")
@@ -52,7 +182,9 @@ class BrahmastraApiHandler(BaseHTTPRequestHandler):
         return data
 
     def do_GET(self) -> None:
-        path = self.path.split("?", 1)[0].rstrip("/") or "/"
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+
         if path in ("/", "/health", "/api/health"):
             self._send_json(
                 200,
@@ -66,6 +198,12 @@ class BrahmastraApiHandler(BaseHTTPRequestHandler):
                     "endpoints": [
                         "GET /health",
                         "GET /api/backend/status",
+                        "GET /api/github/status",
+                        "GET /api/github/auth/url",
+                        "GET /auth/github/start",
+                        "GET /auth/callback",
+                        "GET /api/github/repos",
+                        "POST /auth/github/disconnect",
                         "POST /api/scan/code",
                         "POST /api/github/scan",
                         "POST /api/backend/scan/live",
@@ -79,6 +217,7 @@ class BrahmastraApiHandler(BaseHTTPRequestHandler):
                 200,
                 {
                     "available": True,
+                    "mode": "remote",
                     "engine": "brahmastra-python-v0.3",
                     "pythonVersion": f"Python {sys.version.split()[0]}",
                     "modulesCount": len(BUILTIN_CHECK_MODULES),
@@ -88,6 +227,145 @@ class BrahmastraApiHandler(BaseHTTPRequestHandler):
                     ),
                 },
             )
+            return
+
+        if path == "/api/github/status":
+            client = _get_oauth_client(self.headers)
+            redirect_uri = _get_redirect_uri(self.headers)
+            _, sess = self._get_session()
+            if not sess:
+                self._send_json(
+                    200,
+                    {"configured": bool(client), "connected": False, "viewer": None, "redirectUri": redirect_uri},
+                )
+                return
+            self._send_json(
+                200,
+                {
+                    "configured": bool(client),
+                    "connected": True,
+                    "viewer": sess.get("viewer"),
+                    "redirectUri": redirect_uri,
+                },
+            )
+            return
+
+        if path == "/api/github/auth/url":
+            client = _get_oauth_client(self.headers)
+            redirect_uri = _get_redirect_uri(self.headers)
+            if not client:
+                self._send_json(
+                    400,
+                    {
+                        "configured": False,
+                        "error": (
+                            "GitHub OAuth is not configured yet on the backend. "
+                            "Set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET on Cloud Run "
+                            f"(callback URL: {redirect_uri})."
+                        ),
+                        "redirectUri": redirect_uri,
+                    },
+                )
+                return
+            auth_req = client.begin_authorization()
+            self._send_json(
+                200,
+                {"configured": True, "url": auth_req.authorize_url, "redirectUri": redirect_uri},
+            )
+            return
+
+        if path == "/auth/github/start":
+            client = _get_oauth_client(self.headers)
+            if not client:
+                self._send_html(
+                    400,
+                    _render_oauth_callback_html(
+                        False,
+                        "GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET are not configured on the backend.",
+                    ),
+                )
+                return
+            auth_req = client.begin_authorization()
+            self.send_response(302)
+            self.send_header("Location", auth_req.authorize_url)
+            self.end_headers()
+            return
+
+        if path in ("/auth/callback", "/auth/github/callback"):
+            client = _get_oauth_client(self.headers)
+            if not client:
+                self._send_html(
+                    500,
+                    _render_oauth_callback_html(False, "GitHub OAuth credentials are not configured."),
+                )
+                return
+            try:
+                token = client.complete_authorization(parsed.query)
+                viewer_raw = client.fetch_viewer(token)
+                viewer = {
+                    "login": viewer_raw.get("login", ""),
+                    "name": viewer_raw.get("name"),
+                    "avatar_url": viewer_raw.get("avatar_url"),
+                    "html_url": viewer_raw.get("html_url", ""),
+                }
+                old_sid, _ = self._get_session()
+                if old_sid:
+                    _SESSIONS.pop(old_sid, None)
+                new_sid = secrets.token_urlsafe(32)
+                _SESSIONS[new_sid] = {
+                    "token": token,
+                    "viewer": viewer,
+                    "expires_at": time.time() + SESSION_TTL_SECONDS,
+                }
+                self._send_html(
+                    200,
+                    _render_oauth_callback_html(True),
+                    extra_headers=[self._session_cookie_header(new_sid, SESSION_TTL_SECONDS)],
+                )
+            except GitHubOAuthError as exc:
+                self._send_html(400, _render_oauth_callback_html(False, str(exc)))
+            return
+
+        if path == "/api/github/repos":
+            _, sess = self._get_session()
+            if not sess:
+                self._send_json(401, {"error": "Not connected to GitHub."})
+                return
+            token: OAuthToken = sess["token"]
+            req = urllib.request.Request(
+                "https://api.github.com/user/repos?visibility=all&per_page=100&sort=updated",
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": "Brahmastra-Backend/0.3",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                    **token.auth_header(),
+                },
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    data = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8"))
+                repos = [
+                    {
+                        "id": r.get("id", 0),
+                        "full_name": r.get("full_name", ""),
+                        "owner": (r.get("owner") or {}).get("login", ""),
+                        "name": r.get("name", ""),
+                        "private": bool(r.get("private", False)),
+                        "default_branch": r.get("default_branch", "main"),
+                        "description": r.get("description"),
+                        "language": r.get("language"),
+                        "updated_at": r.get("updated_at", ""),
+                        "archived": bool(r.get("archived", False)),
+                        "size": r.get("size", 0),
+                    }
+                    for r in (data if isinstance(data, list) else [])
+                ]
+                self._send_json(200, {"repos": repos})
+            except urllib.error.HTTPError as exc:
+                self._send_json(400, {"error": f"GitHub API returned HTTP {exc.code}."})
+            except urllib.error.URLError as exc:
+                self._send_json(400, {"error": f"GitHub API connection failed: {exc.reason}"})
             return
 
         self._send_json(404, {"error": "Not found"})
@@ -101,6 +379,19 @@ class BrahmastraApiHandler(BaseHTTPRequestHandler):
             return
         except json.JSONDecodeError:
             self._send_json(400, {"error": "Invalid JSON body."})
+            return
+
+        if path == "/auth/github/disconnect":
+            sid, sess = self._get_session()
+            if sid:
+                _SESSIONS.pop(sid, None)
+            client = _get_oauth_client(self.headers)
+            if sess and client:
+                try:
+                    client.revoke_grant(sess["token"])
+                except Exception:
+                    pass
+            self._send_json(200, {"ok": True}, extra_headers=[self._session_cookie_header("", 0)])
             return
 
         if path == "/api/scan/code":
@@ -145,7 +436,13 @@ class BrahmastraApiHandler(BaseHTTPRequestHandler):
             repo_spec = str(body.get("full_name") or body.get("repo") or "").strip()
             ref = str(body["ref"]).strip() if body.get("ref") else None
             auth_hdr = self.headers.get("Authorization", "")
-            tok = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else resolve_github_token(None)
+            tok: str | None = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else None
+            if not tok:
+                _, sess = self._get_session()
+                if sess:
+                    tok = sess["token"].access_token
+            if not tok:
+                tok = resolve_github_token(None)
             try:
                 with clone_github_repo_snapshot(repo_spec, ref=ref, token=tok) as snap:
                     ctx = ScanContext(source_path=snap.root_path, confirm_ownership=True)

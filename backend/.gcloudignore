@@ -1,0 +1,13 @@
+.git/
+.env*
+.venv/
+venv/
+__pycache__/
+*.pyc
+tests/
+benchmarks/
+coverage/
+*.map
+*.d.ts
+*.tsbuildinfo
+Dockerfile

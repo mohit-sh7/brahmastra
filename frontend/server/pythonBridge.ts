@@ -11,6 +11,7 @@ const REPO_ROOT = path.resolve(__dirname, "..", "..", "backend");
 const CLI_PATH = path.join(REPO_ROOT, "cli.py");
 const MCP_PATH = path.join(REPO_ROOT, "mcp_server.py");
 const PYTHON_BIN = process.env["PYTHON_BIN"] || "python3";
+const REMOTE_BACKEND_URL = (process.env["BRAHMASTRA_BACKEND_URL"] || "").trim().replace(/\/+$/, "");
 
 interface PythonFinding {
   id: string;
@@ -166,14 +167,69 @@ function runPythonCli(
   });
 }
 
+async function fetchRemoteJson(
+  url: string,
+  init: RequestInit,
+  timeoutMs = 120_000
+): Promise<{ ok: boolean; status: number; data: Record<string, unknown> }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, { ...init, signal: controller.signal });
+    const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+    return { ok: resp.ok, status: resp.status, data };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function getPythonBackendStatus(): Promise<{
   available: boolean;
+  mode: "remote" | "local";
+  backendUrl?: string;
   cliPath: string;
   mcpPath: string;
   pythonVersion: string | null;
   engine: string;
   mcpConfig: Record<string, unknown>;
 }> {
+  if (REMOTE_BACKEND_URL) {
+    try {
+      const remote = await fetchRemoteJson(`${REMOTE_BACKEND_URL}/api/backend/status`, { method: "GET" }, 10_000);
+      return {
+        available: remote.ok && Boolean(remote.data["available"]),
+        mode: "remote",
+        backendUrl: REMOTE_BACKEND_URL,
+        cliPath: `${REMOTE_BACKEND_URL}/api/backend/status`,
+        mcpPath: MCP_PATH,
+        pythonVersion: typeof remote.data["pythonVersion"] === "string" ? remote.data["pythonVersion"] : null,
+        engine: typeof remote.data["engine"] === "string" ? remote.data["engine"] : "brahmastra-python-v0.3",
+        mcpConfig: {
+          mcpServers: {
+            "brahmastra-github": {
+              command: PYTHON_BIN,
+              args: [MCP_PATH],
+              env: {
+                GITHUB_TOKEN: "<your_read_only_github_token>",
+              },
+            },
+          },
+        },
+      };
+    } catch {
+      return {
+        available: false,
+        mode: "remote",
+        backendUrl: REMOTE_BACKEND_URL,
+        cliPath: `${REMOTE_BACKEND_URL}/api/backend/status`,
+        mcpPath: MCP_PATH,
+        pythonVersion: null,
+        engine: "brahmastra-python-v0.3",
+        mcpConfig: {},
+      };
+    }
+  }
+
   let cliExists = false;
   try {
     await fs.access(CLI_PATH);
@@ -201,6 +257,7 @@ export async function getPythonBackendStatus(): Promise<{
 
   return {
     available: cliExists && Boolean(pythonVersion),
+    mode: "local",
     cliPath: CLI_PATH,
     mcpPath: MCP_PATH,
     pythonVersion,
@@ -225,6 +282,29 @@ export async function runPythonGitHubScan(opts: {
   ref?: string;
 }): Promise<ServerScanReport> {
   const startedAt = Date.now();
+  if (REMOTE_BACKEND_URL) {
+    const remote = await fetchRemoteJson(`${REMOTE_BACKEND_URL}/api/github/scan`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${opts.token}`,
+      },
+      body: JSON.stringify({
+        full_name: opts.fullName,
+        ref: opts.ref,
+        confirm_ownership: true,
+      }),
+    });
+    if (!remote.ok) {
+      throw new Error(
+        typeof remote.data["error"] === "string"
+          ? remote.data["error"]
+          : `Remote backend returned HTTP ${remote.status}.`
+      );
+    }
+    return normalizePythonReport(remote.data as PythonReport, `github:${opts.fullName}`, opts.ref || "HEAD", startedAt, "drop");
+  }
+
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "brahmastra-ui-gh-"));
   const outFile = path.join(tmpDir, "report.json");
   try {
@@ -264,6 +344,28 @@ export async function runPythonLiveScan(opts: {
     throw new Error("Explicit ownership confirmation is required before running a live scan.");
   }
   const startedAt = Date.now();
+  if (REMOTE_BACKEND_URL) {
+    const remote = await fetchRemoteJson(`${REMOTE_BACKEND_URL}/api/backend/scan/live`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url: opts.url,
+        confirm_ownership: true,
+        active_mode: opts.activeMode === true,
+        oob: opts.oob === true,
+        scope_hosts: opts.scopeHosts,
+      }),
+    });
+    if (!remote.ok) {
+      throw new Error(
+        typeof remote.data["error"] === "string"
+          ? remote.data["error"]
+          : `Remote backend returned HTTP ${remote.status}.`
+      );
+    }
+    return normalizePythonReport(remote.data as PythonReport, opts.url, "live", startedAt, "live");
+  }
+
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "brahmastra-ui-live-"));
   const outFile = path.join(tmpDir, "report.json");
   try {

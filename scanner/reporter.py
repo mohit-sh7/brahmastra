@@ -16,6 +16,8 @@ _REDACTION_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bsk_live_[0-9a-zA-Z]{16,}\b"), "<redacted-stripe-key>"),
     (re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"), "<redacted-slack-token>"),
     (re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"), "<redacted-google-key>"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"), "<redacted-github-token>"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b"), "<redacted-github-token>"),
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"), "<redacted-jwt>"),
     (re.compile(r"(?i)((?:proxy-)?authorization\s*:\s*)(?:bearer\s+)?[^\s\r\n\\]+"), r"\1<redacted>"),
     (re.compile(r"(?i)((?:set-)?cookie\s*:\s*)[^\r\n\\]+"), r"\1<redacted>"),

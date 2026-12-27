@@ -22,10 +22,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--url", help="Target base URL (requires --confirm-ownership).")
     p.add_argument("--source", help="Path to local source directory for static analysis (Module 2 & 8).")
+    p.add_argument("--github-repo", help="GitHub repository to scan directly (`owner/repo` or `https://github.com/owner/repo`; requires --confirm-ownership).")
+    p.add_argument("--github-ref", help="Optional branch, tag, or commit SHA for --github-repo (defaults to default_branch).")
+    p.add_argument("--github-token", help="GitHub token for private/rate-limited repos (prefer `env:GITHUB_TOKEN`; falls back to GITHUB_TOKEN/GH_TOKEN env vars).")
     p.add_argument(
         "--confirm-ownership",
         action="store_true",
-        help="Required flag confirming authorization to scan --url.",
+        help="Required flag confirming authorization to scan --url or --github-repo.",
     )
     p.add_argument("--session-cookie", help="Session cookie for Account A (Module 4/5/6/7/10).")
     p.add_argument("--session-cookie-b", help="Session cookie for Account B (different privilege level).")
@@ -156,11 +159,18 @@ async def run_cli(args: argparse.Namespace) -> int:
     rules_config = getattr(args, "rules_config", None) or cfg.get("rules_config")
     firestore_fix_out = getattr(args, "firestore_fix_out", None) or cfg.get("firestore_fix_out")
 
-    if not any_network_target and not source and not firestore_rules and not rules_config:
-        print("Error: provide at least --url, a network target, --source, or --firestore-rules/--rules-config.", file=sys.stderr)
+    github_repo = getattr(args, "github_repo", None) or cfg.get("github_repo")
+    github_ref = getattr(args, "github_ref", None) or cfg.get("github_ref")
+    github_token_spec = getattr(args, "github_token", None)
+
+    if not any_network_target and not source and not github_repo and not firestore_rules and not rules_config:
+        print("Error: provide at least --url, a network target, --source, --github-repo, or --firestore-rules/--rules-config.", file=sys.stderr)
         return 2
-    if any_network_target and not confirm:
-        print("Error: live-target scanning requires --confirm-ownership.", file=sys.stderr)
+    if (any_network_target or github_repo) and not confirm:
+        print("Error: live-target and GitHub repository scanning require --confirm-ownership.", file=sys.stderr)
+        return 2
+    if source and github_repo:
+        print("Error: pass either --source or --github-repo, not both.", file=sys.stderr)
         return 2
 
     if firestore_rules or rules_config:
@@ -193,58 +203,83 @@ async def run_cli(args: argparse.Namespace) -> int:
         )
     allow_custom = bool(getattr(args, "allow_custom_plugins", False))
 
-    ctx = ScanContext(
-        target_url=url,
-        source_path=Path(source) if source else None,
-        confirm_ownership=confirm,
-        session_cookie=args.session_cookie,
-        session_cookie_b=args.session_cookie_b,
-        bearer_token=args.bearer_token,
-        bearer_token_b=args.bearer_token_b,
-        login_creds_a=creds_a,
-        login_creds_b=creds_b,
-        object_urls=args.object_url or list(cfg.get("object_urls", [])),
-        admin_urls=args.admin_url or list(cfg.get("admin_urls", [])),
-        logout_url=args.logout_url or cfg.get("logout_url"),
-        login_url=args.login_url or cfg.get("login_url"),
-        test_brute_force=args.test_brute_force or bool(cfg.get("test_brute_force", False)),
-        brute_force_attempts=args.brute_force_attempts,
-        upload_endpoint=args.upload_endpoint or cfg.get("upload_endpoint"),
-        ssrf_canary_url=args.ssrf_canary_url or cfg.get("ssrf_canary_url"),
-        test_ai_endpoint=args.test_ai_endpoint or cfg.get("test_ai_endpoint"),
-        check_dns=args.check_dns or bool(cfg.get("check_dns", False)),
-        osv_online=args.osv_online or bool(cfg.get("osv_online", False)),
-        osv_offline_db=args.osv_offline_db or cfg.get("osv_offline_db"),
-        active_mode=args.active_mode or bool(cfg.get("active_mode", False)),
-        scope_hosts=args.scope_host or list(cfg.get("scope_hosts", [])),
-        crawl_max_pages=args.crawl_max_pages,
-        crawl_use_playwright=args.crawl_playwright or bool(cfg.get("crawl_playwright", False)),
-        state_db_path=args.state_db or cfg.get("state_db"),
-        crud_create_url=args.crud_create_url or cfg.get("crud_create_url"),
-        cart_url=args.cart_url or cfg.get("cart_url"),
-        coupon_url=args.coupon_url or cfg.get("coupon_url"),
-        oob_enabled=args.oob or bool(cfg.get("oob", False)),
-        oob_host=getattr(args, "oob_host", None) or cfg.get("oob_host", "127.0.0.1"),
-        oob_port=int(getattr(args, "oob_port", 0) or cfg.get("oob_port", 0)),
-        oob_public_url=getattr(args, "oob_public_url", None) or cfg.get("oob_public_url"),
-        allow_custom_plugins=allow_custom,
-        include_tests=bool(getattr(args, "include_tests", False) or cfg.get("include_tests", False)),
-        scan_git_history=args.scan_git_history or bool(cfg.get("scan_git_history", False)),
-        ai_config_path=args.ai_config or cfg.get("ai_config"),
-        rules_file=getattr(args, "rules_file", None) or cfg.get("rules_file"),
-        firestore_rules_path=firestore_rules,
-        firestore_config_path=rules_config,
-        firestore_fix_out=firestore_fix_out,
-        ignore_file=args.ignore_file or cfg.get("ignore_file"),
-        external_reports=args.import_report or list(cfg.get("external_reports", [])),
-        concurrency=args.concurrency,
-        rate_limit_rps=args.rate_limit,
-        timeout=args.timeout,
-        verify_tls=not args.insecure,
-    )
+    def _build_ctx(effective_source: Path | None) -> ScanContext:
+        return ScanContext(
+            target_url=url,
+            source_path=effective_source,
+            confirm_ownership=confirm,
+            session_cookie=args.session_cookie,
+            session_cookie_b=args.session_cookie_b,
+            bearer_token=args.bearer_token,
+            bearer_token_b=args.bearer_token_b,
+            login_creds_a=creds_a,
+            login_creds_b=creds_b,
+            object_urls=args.object_url or list(cfg.get("object_urls", [])),
+            admin_urls=args.admin_url or list(cfg.get("admin_urls", [])),
+            logout_url=args.logout_url or cfg.get("logout_url"),
+            login_url=args.login_url or cfg.get("login_url"),
+            test_brute_force=args.test_brute_force or bool(cfg.get("test_brute_force", False)),
+            brute_force_attempts=args.brute_force_attempts,
+            upload_endpoint=args.upload_endpoint or cfg.get("upload_endpoint"),
+            ssrf_canary_url=args.ssrf_canary_url or cfg.get("ssrf_canary_url"),
+            test_ai_endpoint=args.test_ai_endpoint or cfg.get("test_ai_endpoint"),
+            check_dns=args.check_dns or bool(cfg.get("check_dns", False)),
+            osv_online=args.osv_online or bool(cfg.get("osv_online", False)),
+            osv_offline_db=args.osv_offline_db or cfg.get("osv_offline_db"),
+            active_mode=args.active_mode or bool(cfg.get("active_mode", False)),
+            scope_hosts=args.scope_host or list(cfg.get("scope_hosts", [])),
+            crawl_max_pages=args.crawl_max_pages,
+            crawl_use_playwright=args.crawl_playwright or bool(cfg.get("crawl_playwright", False)),
+            state_db_path=args.state_db or cfg.get("state_db"),
+            crud_create_url=args.crud_create_url or cfg.get("crud_create_url"),
+            cart_url=args.cart_url or cfg.get("cart_url"),
+            coupon_url=args.coupon_url or cfg.get("coupon_url"),
+            oob_enabled=args.oob or bool(cfg.get("oob", False)),
+            oob_host=getattr(args, "oob_host", None) or cfg.get("oob_host", "127.0.0.1"),
+            oob_port=int(getattr(args, "oob_port", 0) or cfg.get("oob_port", 0)),
+            oob_public_url=getattr(args, "oob_public_url", None) or cfg.get("oob_public_url"),
+            allow_custom_plugins=allow_custom,
+            include_tests=bool(getattr(args, "include_tests", False) or cfg.get("include_tests", False)),
+            scan_git_history=args.scan_git_history or bool(cfg.get("scan_git_history", False)),
+            ai_config_path=args.ai_config or cfg.get("ai_config"),
+            rules_file=getattr(args, "rules_file", None) or cfg.get("rules_file"),
+            firestore_rules_path=firestore_rules,
+            firestore_config_path=rules_config,
+            firestore_fix_out=firestore_fix_out,
+            ignore_file=args.ignore_file or cfg.get("ignore_file"),
+            external_reports=args.import_report or list(cfg.get("external_reports", [])),
+            concurrency=args.concurrency,
+            rate_limit_rps=args.rate_limit,
+            timeout=args.timeout,
+            verify_tls=not args.insecure,
+        )
 
     engine = ScanEngine(allow_custom_plugins=allow_custom)
-    result = await engine.run(ctx)
+    if github_repo:
+        from scanner.github_connector import (
+            GitHubConnectorError,
+            clone_github_repo_snapshot,
+            resolve_github_token,
+        )
+
+        try:
+            gh_token = resolve_github_token(github_token_spec)
+            with clone_github_repo_snapshot(
+                github_repo,
+                ref=github_ref,
+                token=gh_token,
+                timeout=max(10.0, float(args.timeout)),
+            ) as snap:
+                ctx = _build_ctx(snap.root_path)
+                result = await engine.run(ctx)
+                if not url:
+                    result.target = f"github:{snap.owner}/{snap.repo}@{snap.ref}"
+        except GitHubConnectorError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+    else:
+        ctx = _build_ctx(Path(source) if source else None)
+        result = await engine.run(ctx)
 
     diff = None
     if args.diff_against:

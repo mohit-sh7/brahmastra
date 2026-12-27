@@ -127,6 +127,36 @@ python3 cli.py \
   --out report.md
 ```
 
+### 3b. Direct GitHub Repository Scan (Public & Private)
+Read and scan any public or private GitHub repo directly via the GitHub API tarball endpoint (no local clone required; always requires `--confirm-ownership`, extracts safely into a temporary directory with symlink/zip-slip/size caps, and deletes it automatically on exit):
+```bash
+export GITHUB_TOKEN="ghp_your_read_only_token"   # optional for public repos; required for private
+
+python3 cli.py \
+  --github-repo owner/repo \
+  --github-ref main \
+  --github-token env:GITHUB_TOKEN \
+  --confirm-ownership \
+  --out github_report.json
+```
+
+### 3c. GitHub MCP Connector (`mcp_server.py`)
+Run Brahmastra as a **zero-dependency stdio MCP server** so any MCP client (Antigravity, Claude Desktop, Cursor, VS Code) can list, read (redacted by default), and scan your public & private GitHub repositories using `GITHUB_TOKEN`/`GH_TOKEN`:
+```json
+{
+  "mcpServers": {
+    "brahmastra-github": {
+      "command": "python3",
+      "args": ["/path/to/brahmastra/mcp_server.py"],
+      "env": {
+        "GITHUB_TOKEN": "ghp_your_read_only_token"
+      }
+    }
+  }
+}
+```
+Exposed tools: `github_list_repos`, `github_get_repo`, `github_read_file` (redacted by default), and `github_scan_repo` (requires `confirm_ownership: true`).
+
 ### 4. Historical Diff Between Two Scans
 ```bash
 python3 cli.py \

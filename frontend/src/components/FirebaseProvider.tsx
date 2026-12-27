@@ -8,7 +8,12 @@ import {
   useState,
 } from "react";
 import { User, onAuthStateChanged, signInWithPopup, signOut } from "firebase/auth";
-import { auth, googleProvider, isFirebaseConfigured } from "@/src/lib/firebase";
+import {
+  auth,
+  ensureFirebaseInitialized,
+  googleProvider,
+  isFirebaseConfigured,
+} from "@/src/lib/firebase";
 
 interface FirebaseContextValue {
   user: User | null;
@@ -45,7 +50,7 @@ function formatAuthError(error: unknown): string | null {
     return "Google Sign-In is disabled in your Firebase project. Enable it under Firebase Console → Authentication → Sign-in method.";
   }
   if (combined.includes("auth/api-key-not-valid") || combined.includes("auth/invalid-api-key")) {
-    return "Firebase API key is missing or invalid. Set VITE_FIREBASE_API_KEY, VITE_FIREBASE_AUTH_DOMAIN, and VITE_FIREBASE_PROJECT_ID in your Vercel Environment Variables and redeploy.";
+    return "Firebase API key is missing or invalid. Check the backend Firebase config environment variables.";
   }
   if (combined.includes("auth/network-request-failed")) {
     return "Network error while contacting Firebase Auth. Check your connection and try again.";
@@ -57,21 +62,39 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [isSigningIn, setIsSigningIn] = useState(false);
+  const [configured, setConfigured] = useState(isFirebaseConfigured);
   const [authError, setAuthError] = useState<string | null>(null);
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
-      setUser(nextUser);
-      setAuthReady(true);
+    let active = true;
+    let unsubscribe: (() => void) | undefined;
+
+    void ensureFirebaseInitialized().then((ready) => {
+      if (!active) return;
+      setConfigured(ready);
+      if (!ready) {
+        setAuthReady(true);
+        return;
+      }
+      unsubscribe = onAuthStateChanged(auth, (nextUser) => {
+        setUser(nextUser);
+        setAuthReady(true);
+      });
     });
-    return unsubscribe;
+
+    return () => {
+      active = false;
+      if (unsubscribe) unsubscribe();
+    };
   }, []);
 
   const signInWithGoogle = useCallback(async () => {
     setAuthError(null);
-    if (!isFirebaseConfigured) {
+    const ready = await ensureFirebaseInitialized();
+    setConfigured(ready);
+    if (!ready) {
       setAuthError(
-        "Firebase Sign-In is not configured on this deployment yet. Set VITE_FIREBASE_API_KEY, VITE_FIREBASE_AUTH_DOMAIN, and VITE_FIREBASE_PROJECT_ID in Vercel Environment Variables and redeploy."
+        "Firebase Sign-In is not configured on the backend yet. Please reload in a moment or verify Cloud Run env vars."
       );
       return;
     }
@@ -104,13 +127,13 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
       user,
       authReady,
       isSigningIn,
-      isFirebaseConfigured,
+      isFirebaseConfigured: configured,
       authError,
       signInWithGoogle,
       signOutUser,
       clearAuthError,
     }),
-    [user, authReady, isSigningIn, authError, signInWithGoogle, signOutUser, clearAuthError]
+    [user, authReady, isSigningIn, configured, authError, signInWithGoogle, signOutUser, clearAuthError]
   );
 
   return <FirebaseContext.Provider value={value}>{children}</FirebaseContext.Provider>;

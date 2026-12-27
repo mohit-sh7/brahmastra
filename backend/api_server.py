@@ -229,6 +229,33 @@ class BrahmastraApiHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path in ("/api/backend/firebase/config", "/api/firebase/config"):
+            api_key = os.environ.get("FIREBASE_API_KEY", "").strip()
+            auth_domain = os.environ.get("FIREBASE_AUTH_DOMAIN", "").strip()
+            project_id = os.environ.get("FIREBASE_PROJECT_ID", "").strip()
+            configured = bool(api_key and auth_domain and project_id)
+            if not configured:
+                self._send_json(
+                    200,
+                    {"configured": False},
+                )
+                return
+            self._send_json(
+                200,
+                {
+                    "configured": True,
+                    "apiKey": api_key,
+                    "authDomain": auth_domain,
+                    "projectId": project_id,
+                    "storageBucket": os.environ.get("FIREBASE_STORAGE_BUCKET", "").strip(),
+                    "messagingSenderId": os.environ.get("FIREBASE_MESSAGING_SENDER_ID", "").strip(),
+                    "appId": os.environ.get("FIREBASE_APP_ID", "").strip(),
+                    "firestoreDatabaseId": os.environ.get("FIREBASE_DATABASE_ID", "(default)").strip()
+                    or "(default)",
+                },
+            )
+            return
+
         if path == "/api/github/status":
             client = _get_oauth_client(self.headers)
             redirect_uri = _get_redirect_uri(self.headers)

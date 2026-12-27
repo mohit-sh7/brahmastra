@@ -12,11 +12,13 @@ import {
   Radio,
   FolderArchive,
   AlertTriangle,
+  LogIn,
 } from "lucide-react";
 import { ScanInputMode, ScanTargetConfig } from "@/src/types/scanner";
 import { LLM_ADAPTER_PRESETS, SAMPLE_FIXTURES } from "@/src/data/modules";
 import { Switch } from "@/src/components/ui/switch";
 import { StarshipButton } from "@/src/components/StarshipButton";
+import { useFirebaseAuth } from "@/src/components/FirebaseProvider";
 import { cn } from "@/src/lib/utils";
 
 interface TargetConsoleProps {
@@ -32,6 +34,8 @@ const MODE_OPTIONS: { id: ScanInputMode; label: string }[] = [
 
 export function TargetConsole({ onStartScan, onDragStateChange }: TargetConsoleProps) {
   const prefersReduced = useReducedMotion();
+  const { user, authReady, isSigningIn, authError, signInWithGoogle } = useFirebaseAuth();
+  const isSignedIn = Boolean(user);
   const [mode, setMode] = useState<ScanInputMode>("drop");
   const [isDragging, setIsDragging] = useState(false);
   const [isHoveringConsole, setIsHoveringConsole] = useState(false);
@@ -55,6 +59,7 @@ export function TargetConsole({ onStartScan, onDragStateChange }: TargetConsoleP
 
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault();
+    if (!isSignedIn) return;
     if (!isDragging) {
       setIsDragging(true);
       onDragStateChange(true);
@@ -71,6 +76,10 @@ export function TargetConsole({ onStartScan, onDragStateChange }: TargetConsoleP
     e.preventDefault();
     setIsDragging(false);
     onDragStateChange(false);
+    if (!isSignedIn) {
+      setErrorMsg("Please sign in with Google before uploading files.");
+      return;
+    }
     setErrorMsg(null);
     const dropped = Array.from(e.dataTransfer.files);
     if (dropped.length > 0) {
@@ -80,6 +89,11 @@ export function TargetConsole({ onStartScan, onDragStateChange }: TargetConsoleP
   };
 
   const handleFilePick = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!isSignedIn) {
+      e.target.value = "";
+      setErrorMsg("Please sign in with Google before uploading files.");
+      return;
+    }
     setErrorMsg(null);
     const picked = Array.from(e.target.files || []);
     if (picked.length > 0) {
@@ -94,6 +108,10 @@ export function TargetConsole({ onStartScan, onDragStateChange }: TargetConsoleP
   };
 
   const selectSample = (id: string) => {
+    if (!isSignedIn) {
+      setErrorMsg("Please sign in with Google before loading test bundles or scanning.");
+      return;
+    }
     setErrorMsg(null);
     setFiles([]);
     setSampleFixtureId(id);
@@ -102,14 +120,20 @@ export function TargetConsole({ onStartScan, onDragStateChange }: TargetConsoleP
   const activePreset = LLM_ADAPTER_PRESETS.find((p) => p.id === llmAdapter);
 
   const canInitialize =
-    mode === "drop"
+    isSignedIn &&
+    (mode === "drop"
       ? files.length > 0 || Boolean(sampleFixtureId)
       : mode === "url"
         ? url.trim().length > 0 && confirmOwnership
-        : llmEndpoint.trim().length > 0;
+        : llmEndpoint.trim().length > 0);
 
   const handleSubmit = () => {
     setErrorMsg(null);
+
+    if (!isSignedIn) {
+      setErrorMsg("Please sign in with Google before uploading files or initializing a scan.");
+      return;
+    }
 
     if (mode === "drop") {
       if (files.length === 0 && !sampleFixtureId) {
@@ -260,10 +284,14 @@ export function TargetConsole({ onStartScan, onDragStateChange }: TargetConsoleP
                   onDragOver={handleDragOver}
                   onDragLeave={handleDragLeave}
                   onDrop={handleDrop}
-                  onClick={() => fileInputRef.current?.click()}
-                  role="button"
-                  tabIndex={0}
+                  onClick={() => {
+                    if (!isSignedIn) return;
+                    fileInputRef.current?.click();
+                  }}
+                  role={isSignedIn ? "button" : undefined}
+                  tabIndex={isSignedIn ? 0 : -1}
                   onKeyDown={(e) => {
+                    if (!isSignedIn) return;
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
                       fileInputRef.current?.click();
@@ -271,98 +299,126 @@ export function TargetConsole({ onStartScan, onDragStateChange }: TargetConsoleP
                   }}
                   aria-label="Drop source code archives, IaC manifests, Firestore rules, or security reports"
                   className={cn(
-                    "group relative flex min-h-[210px] cursor-pointer flex-col items-center justify-center overflow-hidden rounded-xl border border-dashed px-6 py-8 text-center transition-colors duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#38BDF8]",
-                    isDragging
-                      ? "border-[#38BDF8] bg-[#38BDF8]/[0.07]"
-                      : "border-white/[0.14] bg-white/[0.015] hover:border-[#38BDF8]/45 hover:bg-white/[0.03]"
+                    "group relative flex min-h-[210px] flex-col items-center justify-center overflow-hidden rounded-xl border border-dashed px-6 py-8 text-center transition-colors duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#38BDF8]",
+                    !isSignedIn
+                      ? "cursor-default border-[#F59E0B]/30 bg-[#F59E0B]/[0.03]"
+                      : isDragging
+                        ? "cursor-pointer border-[#38BDF8] bg-[#38BDF8]/[0.07]"
+                        : "cursor-pointer border-white/[0.14] bg-white/[0.015] hover:border-[#38BDF8]/45 hover:bg-white/[0.03]"
                   )}
                 >
                   <input
                     ref={fileInputRef}
                     type="file"
                     multiple
+                    disabled={!isSignedIn}
                     accept=".zip,.json,.sarif,.toml,.rules,.tf,.yaml,.yml,.js,.ts,.tsx,.jsx,.py,.go,.rb,.txt,.lock,Dockerfile"
                     onChange={handleFilePick}
                     className="hidden"
                   />
 
-                  {/* Animated Stacked File Cards <-> Target Lock-On Reticle */}
-                  <div className="relative mb-5 flex h-20 w-28 items-center justify-center">
-                    <AnimatePresence mode="wait">
-                      {isDragging ? (
-                        <motion.div
-                          key="reticle"
-                          initial={{ scale: 0.72, opacity: 0, rotate: -45 }}
-                          animate={{ scale: 1, opacity: 1, rotate: 0 }}
-                          exit={{ scale: 0.8, opacity: 0 }}
-                          transition={{ type: "spring", stiffness: 360, damping: 24 }}
-                          className="relative flex h-16 w-16 items-center justify-center"
-                        >
-                          <svg viewBox="0 0 64 64" className="h-16 w-16 text-[#38BDF8]" fill="none">
-                            <path d="M4 18V6H16M48 6H60V18M60 46V58H48M16 58H4V46" stroke="currentColor" strokeWidth="2" />
-                            <circle cx="32" cy="32" r="14" stroke="currentColor" strokeWidth="1.25" strokeDasharray="4 4" />
-                            <circle cx="32" cy="32" r="3" fill="currentColor" />
-                            <line x1="32" y1="8" x2="32" y2="15" stroke="currentColor" strokeWidth="1.5" />
-                            <line x1="32" y1="49" x2="32" y2="56" stroke="currentColor" strokeWidth="1.5" />
-                            <line x1="8" y1="32" x2="15" y2="32" stroke="currentColor" strokeWidth="1.5" />
-                            <line x1="49" y1="32" x2="56" y2="32" stroke="currentColor" strokeWidth="1.5" />
-                          </svg>
-                        </motion.div>
-                      ) : (
-                        <motion.div
-                          key="stack"
-                          initial={{ opacity: 0, scale: 0.9 }}
-                          animate={{ opacity: 1, scale: 1 }}
-                          exit={{ opacity: 0, scale: 0.85 }}
-                          className="relative h-16 w-24"
-                        >
-                          <motion.div
-                            animate={
-                              prefersReduced
-                                ? undefined
-                                : { y: [0, -3, 0], rotate: [-11, -13, -11] }
-                            }
-                            transition={{ duration: 4.6, repeat: Infinity, ease: "easeInOut" }}
-                            className="absolute left-2 top-2 flex h-12 w-10 items-center justify-center rounded-lg border border-white/10 bg-[#0D1117] text-[#8A94A6] shadow-lg"
-                          >
-                            <FileJson className="h-4 w-4" />
-                          </motion.div>
-                          <motion.div
-                            animate={
-                              prefersReduced
-                                ? undefined
-                                : { y: [0, -2, 0], rotate: [10, 12, 10] }
-                            }
-                            transition={{ duration: 5.1, repeat: Infinity, ease: "easeInOut", delay: 0.4 }}
-                            className="absolute right-2 top-2 flex h-12 w-10 items-center justify-center rounded-lg border border-white/10 bg-[#0D1117] text-[#8A94A6] shadow-lg"
-                          >
-                            <ShieldAlert className="h-4 w-4" />
-                          </motion.div>
-                          <motion.div
-                            animate={prefersReduced ? undefined : { y: [0, -4, 0] }}
-                            transition={{ duration: 3.8, repeat: Infinity, ease: "easeInOut", delay: 0.2 }}
-                            className="absolute left-1/2 top-0.5 flex h-14 w-12 -translate-x-1/2 items-center justify-center rounded-lg border border-[#38BDF8]/40 bg-[#0F1724] text-[#38BDF8] shadow-[0_10px_30px_rgba(56,189,248,0.14)]"
-                          >
-                            <FileCode2 className="h-5 w-5" />
-                          </motion.div>
-                        </motion.div>
-                      )}
-                    </AnimatePresence>
-                  </div>
+                  {!isSignedIn ? (
+                    <div className="flex max-w-md flex-col items-center">
+                      <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-xl border border-[#F59E0B]/35 bg-[#F59E0B]/[0.1] text-[#F59E0B]">
+                        <Lock className="h-5 w-5" />
+                      </div>
+                      <p className="text-[15px] font-medium text-[#F4F7FA]">
+                        Sign in required to upload &amp; scan
+                      </p>
+                      <p className="mt-1.5 text-xs leading-relaxed text-[#8A94A6]">
+                        Uploads and security scans are locked until you sign in with Google. Your scan history stays tied to your account.
+                      </p>
+                      <button
+                        type="button"
+                        disabled={!authReady || isSigningIn}
+                        onClick={() => void signInWithGoogle()}
+                        className="mt-5 inline-flex items-center gap-2 rounded-lg border border-[#38BDF8]/45 bg-[#38BDF8]/[0.14] px-4 py-2 text-xs font-medium text-[#F4F7FA] transition-colors hover:bg-[#38BDF8]/[0.24] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#38BDF8] disabled:opacity-50"
+                      >
+                        <LogIn className="h-3.5 w-3.5 text-[#38BDF8]" />
+                        {isSigningIn ? "Signing in..." : "Sign in with Google"}
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      {/* Animated Stacked File Cards <-> Target Lock-On Reticle */}
+                      <div className="relative mb-5 flex h-20 w-28 items-center justify-center">
+                        <AnimatePresence mode="wait">
+                          {isDragging ? (
+                            <motion.div
+                              key="reticle"
+                              initial={{ scale: 0.72, opacity: 0, rotate: -45 }}
+                              animate={{ scale: 1, opacity: 1, rotate: 0 }}
+                              exit={{ scale: 0.8, opacity: 0 }}
+                              transition={{ type: "spring", stiffness: 360, damping: 24 }}
+                              className="relative flex h-16 w-16 items-center justify-center"
+                            >
+                              <svg viewBox="0 0 64 64" className="h-16 w-16 text-[#38BDF8]" fill="none">
+                                <path d="M4 18V6H16M48 6H60V18M60 46V58H48M16 58H4V46" stroke="currentColor" strokeWidth="2" />
+                                <circle cx="32" cy="32" r="14" stroke="currentColor" strokeWidth="1.25" strokeDasharray="4 4" />
+                                <circle cx="32" cy="32" r="3" fill="currentColor" />
+                                <line x1="32" y1="8" x2="32" y2="15" stroke="currentColor" strokeWidth="1.5" />
+                                <line x1="32" y1="49" x2="32" y2="56" stroke="currentColor" strokeWidth="1.5" />
+                                <line x1="8" y1="32" x2="15" y2="32" stroke="currentColor" strokeWidth="1.5" />
+                                <line x1="49" y1="32" x2="56" y2="32" stroke="currentColor" strokeWidth="1.5" />
+                              </svg>
+                            </motion.div>
+                          ) : (
+                            <motion.div
+                              key="stack"
+                              initial={{ opacity: 0, scale: 0.9 }}
+                              animate={{ opacity: 1, scale: 1 }}
+                              exit={{ opacity: 0, scale: 0.85 }}
+                              className="relative h-16 w-24"
+                            >
+                              <motion.div
+                                animate={
+                                  prefersReduced
+                                    ? undefined
+                                    : { y: [0, -3, 0], rotate: [-11, -13, -11] }
+                                }
+                                transition={{ duration: 4.6, repeat: Infinity, ease: "easeInOut" }}
+                                className="absolute left-2 top-2 flex h-12 w-10 items-center justify-center rounded-lg border border-white/10 bg-[#0D1117] text-[#8A94A6] shadow-lg"
+                              >
+                                <FileJson className="h-4 w-4" />
+                              </motion.div>
+                              <motion.div
+                                animate={
+                                  prefersReduced
+                                    ? undefined
+                                    : { y: [0, -2, 0], rotate: [10, 12, 10] }
+                                }
+                                transition={{ duration: 5.1, repeat: Infinity, ease: "easeInOut", delay: 0.4 }}
+                                className="absolute right-2 top-2 flex h-12 w-10 items-center justify-center rounded-lg border border-white/10 bg-[#0D1117] text-[#8A94A6] shadow-lg"
+                              >
+                                <ShieldAlert className="h-4 w-4" />
+                              </motion.div>
+                              <motion.div
+                                animate={prefersReduced ? undefined : { y: [0, -4, 0] }}
+                                transition={{ duration: 3.8, repeat: Infinity, ease: "easeInOut", delay: 0.2 }}
+                                className="absolute left-1/2 top-0.5 flex h-14 w-12 -translate-x-1/2 items-center justify-center rounded-lg border border-[#38BDF8]/40 bg-[#0F1724] text-[#38BDF8] shadow-[0_10px_30px_rgba(56,189,248,0.14)]"
+                              >
+                                <FileCode2 className="h-5 w-5" />
+                              </motion.div>
+                            </motion.div>
+                          )}
+                        </AnimatePresence>
+                      </div>
 
-                  <p className="text-[15px] font-medium text-[#F4F7FA]">
-                    {isDragging
-                      ? "Release to lock target artifacts"
-                      : "Drop source archive, IaC manifests, or JSON reports"}
-                  </p>
-                  <p className="mt-1.5 max-w-lg text-xs leading-relaxed text-[#8A94A6]">
-                    .zip · package.json · lockfiles · Dockerfile · K8s · Terraform .tf · Firestore .rules · .brahmastra.toml · SARIF / Semgrep / Gitleaks / Trivy JSON
-                  </p>
+                      <p className="text-[15px] font-medium text-[#F4F7FA]">
+                        {isDragging
+                          ? "Release to lock target artifacts"
+                          : "Drop source archive, IaC manifests, or JSON reports"}
+                      </p>
+                      <p className="mt-1.5 max-w-lg text-xs leading-relaxed text-[#8A94A6]">
+                        .zip · package.json · lockfiles · Dockerfile · K8s · Terraform .tf · Firestore .rules · .brahmastra.toml · SARIF / Semgrep / Gitleaks / Trivy JSON
+                      </p>
 
-                  <span className="mt-4 inline-flex items-center gap-1.5 text-xs font-medium text-[#38BDF8] group-hover:underline">
-                    <Upload className="h-3.5 w-3.5" />
-                    Browse local files
-                  </span>
+                      <span className="mt-4 inline-flex items-center gap-1.5 text-xs font-medium text-[#38BDF8] group-hover:underline">
+                        <Upload className="h-3.5 w-3.5" />
+                        Browse local files
+                      </span>
+                    </>
+                  )}
                 </div>
 
                 {/* Selected Files or Sample Fixture Summary */}
@@ -420,9 +476,10 @@ export function TargetConsole({ onStartScan, onDragStateChange }: TargetConsoleP
                         <button
                           key={fx.id}
                           type="button"
+                          disabled={!isSignedIn}
                           onClick={() => selectSample(fx.id)}
                           className={cn(
-                            "whitespace-nowrap rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#38BDF8]",
+                            "whitespace-nowrap rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#38BDF8] disabled:cursor-not-allowed disabled:opacity-45",
                             active
                               ? "border-[#38BDF8]/50 bg-[#38BDF8]/10 text-[#F4F7FA]"
                               : "border-white/[0.09] bg-white/[0.02] text-[#A9B3C4] hover:border-white/20 hover:text-[#F4F7FA]"
@@ -636,11 +693,30 @@ export function TargetConsole({ onStartScan, onDragStateChange }: TargetConsoleP
             )}
           </AnimatePresence>
 
+          {/* Sign-in reminder on URL / LLM modes */}
+          {!isSignedIn && mode !== "drop" && (
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#F59E0B]/30 bg-[#F59E0B]/[0.06] px-3.5 py-2.5 text-xs text-[#FDE68A]">
+              <div className="flex items-center gap-2">
+                <Lock className="h-3.5 w-3.5 shrink-0 text-[#F59E0B]" />
+                <span>Sign in with Google to run security scans.</span>
+              </div>
+              <button
+                type="button"
+                disabled={!authReady || isSigningIn}
+                onClick={() => void signInWithGoogle()}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-[#38BDF8]/45 bg-[#38BDF8]/[0.14] px-2.5 py-1 text-[11px] font-medium text-[#F4F7FA] transition-colors hover:bg-[#38BDF8]/[0.24] disabled:opacity-50"
+              >
+                <LogIn className="h-3 w-3 text-[#38BDF8]" />
+                {isSigningIn ? "Signing in..." : "Sign In"}
+              </button>
+            </div>
+          )}
+
           {/* Inline Error Feedback */}
-          {errorMsg && (
+          {(errorMsg || authError) && (
             <div className="mt-4 flex items-center gap-2 rounded-lg border border-[#EF4444]/35 bg-[#EF4444]/[0.08] px-3.5 py-2.5 text-xs text-[#FCA5A5]">
               <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[#EF4444]" />
-              <span>{errorMsg}</span>
+              <span>{authError || errorMsg}</span>
             </div>
           )}
 

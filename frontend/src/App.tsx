@@ -62,7 +62,7 @@ const NAV_ITEMS: { id: AppView; label: string }[] = [
 const INTRO_SEEN_KEY = "brahmastra_intro_seen_v1";
 
 export default function App() {
-  const { user, authReady, isSigningIn, authError, signInWithGoogle, signOutUser } =
+  const { user, authReady, isSigningIn, authError, signInWithGoogle, signOutUser, clearAuthError } =
     useFirebaseAuth();
 
   const [showIntro, setShowIntro] = useState<boolean>(() => {
@@ -232,6 +232,7 @@ export default function App() {
 
   const handleStartScan = useCallback(
     async (config: ScanTargetConfig) => {
+      if (!user) return;
       clearTimers();
       abortedRef.current = false;
       pendingReportRef.current = null;
@@ -400,7 +401,7 @@ export default function App() {
       }, totalWait);
       timersRef.current.push(finalTimer);
     },
-    [clearTimers, finishScan, pushLog]
+    [clearTimers, finishScan, pushLog, user]
   );
 
   const handleSkipScan = useCallback(() => {
@@ -716,6 +717,18 @@ export default function App() {
             showIntro && "pointer-events-none opacity-0"
           )}
         >
+          {authError && !(view === "console" && stage === "idle") && view !== "history" && (
+            <div className="mx-auto mb-6 flex max-w-[780px] items-start justify-between gap-3 rounded-xl border border-[#EF4444]/35 bg-[#EF4444]/[0.1] px-4 py-3 text-xs text-[#FCA5A5]">
+              <span>{authError}</span>
+              <button
+                type="button"
+                onClick={clearAuthError}
+                className="shrink-0 font-medium text-[#FCA5A5] underline-offset-2 hover:underline"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
           <AnimatePresence mode="wait">
             {view === "console" && stage === "idle" && (
               <motion.section

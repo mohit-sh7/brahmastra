@@ -37,6 +37,8 @@ function formatAuthError(error: unknown): string | null {
     error instanceof Error ? error.message : "Google sign-in could not be completed.";
   const combined = `${code} ${msg}`;
 
+  console.error("[Brahmastra Firebase Auth]", { code, message: msg });
+
   if (combined.includes("auth/popup-closed-by-user") || combined.includes("auth/cancelled-popup-request")) {
     return null;
   }
@@ -52,10 +54,15 @@ function formatAuthError(error: unknown): string | null {
   if (combined.includes("auth/api-key-not-valid") || combined.includes("auth/invalid-api-key")) {
     return "Firebase API key is missing or invalid. Check the backend Firebase config environment variables.";
   }
+  if (combined.includes("auth/configuration-not-found")) {
+    return "Firebase Authentication configuration was not found for this project. Confirm Google Sign-In is enabled in Firebase Console.";
+  }
   if (combined.includes("auth/network-request-failed")) {
     return "Network error while contacting Firebase Auth. Check your connection and try again.";
   }
-  return "Could not sign in with Google right now. Please try again.";
+  return code
+    ? `Could not sign in with Google (${code}). Please try again.`
+    : `Could not sign in with Google right now (${msg}). Please try again.`;
 }
 
 export function FirebaseProvider({ children }: { children: ReactNode }) {

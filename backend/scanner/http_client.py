@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import http.client
+import ipaddress
 import json
+import socket
 import ssl
 import time
 import urllib.error
@@ -66,6 +69,107 @@ def _normalize_origin(url: str) -> str:
     return f"{scheme}://{host}:{port}"
 
 
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_MAX_SSRF_REDIRECTS = 5
+
+
+def is_blocked_ip(ip_str: str) -> bool:
+    """Return True for loopback, private, link-local, CGNAT, metadata, multicast, or reserved IPs."""
+    raw = ip_str.strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    if "%" in raw:
+        raw = raw.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return True
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return is_blocked_ip(str(addr.ipv4_mapped))
+    if isinstance(addr, ipaddress.IPv4Address) and addr in _CGNAT_NETWORK:
+        return True
+    return bool(
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    )
+
+
+def resolve_and_validate_host(host: str, port: int) -> str:
+    """Resolve host and verify every returned IP is public; return the pinned IP string."""
+    norm_host = host.strip().lower().strip("[]")
+    if not norm_host or norm_host == "localhost" or norm_host.endswith(".localhost"):
+        raise ValueError(f"SSRF guard blocked loopback hostname: {host}")
+    try:
+        literal = ipaddress.ip_address(norm_host)
+        if is_blocked_ip(str(literal)):
+            raise ValueError(f"SSRF guard blocked private/reserved IP: {norm_host}")
+        return str(literal)
+    except ValueError as exc:
+        if "SSRF guard blocked" in str(exc):
+            raise
+    try:
+        infos = socket.getaddrinfo(norm_host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError(f"Failed to resolve host {host!r}: {exc}") from exc
+    if not infos:
+        raise ValueError(f"No IP addresses resolved for host {host!r}")
+    ips = [str(info[4][0]) for info in infos]
+    for ip in ips:
+        if is_blocked_ip(ip):
+            raise ValueError(f"SSRF guard blocked private/reserved IP {ip} for host {host}")
+    return ips[0]
+
+
+def _make_pinned_handlers(pinned_ip: str, verify_tls: bool, sni_hostname: str) -> list[Any]:
+    class _PinnedHTTPConnection(http.client.HTTPConnection):
+        def connect(self) -> None:
+            self.sock = socket.create_connection(
+                (pinned_ip, self.port),
+                self.timeout,
+                self.source_address,
+            )
+            if self._tunnel_host:
+                self._tunnel()
+
+    class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+        def connect(self) -> None:
+            sock = socket.create_connection(
+                (pinned_ip, self.port),
+                self.timeout,
+                self.source_address,
+            )
+            if self._tunnel_host:
+                self.sock = sock
+                self._tunnel()
+            ctx = self._context
+            self.sock = ctx.wrap_socket(sock, server_hostname=sni_hostname)
+
+    class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(_PinnedHTTPConnection, req)
+
+    class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+        def __init__(self, context: ssl.SSLContext):
+            super().__init__(context=context)
+            self._ssl_ctx = context
+
+        def https_open(self, req):
+            return self.do_open(
+                lambda host, **kw: _PinnedHTTPSConnection(host, context=self._ssl_ctx, **kw),
+                req,
+            )
+
+    ctx = ssl.create_default_context()
+    if not verify_tls:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    return [_PinnedHTTPHandler(), _PinnedHTTPSHandler(ctx)]
+
+
 class SafeAsyncClient:
     """Rate-limited, concurrency-capped async HTTP client.
 
@@ -87,6 +191,7 @@ class SafeAsyncClient:
         auth_origins: set[str] | None = None,
         max_response_bytes: int = 2 * 1024 * 1024,
         max_retries: int = 1,
+        block_private_ips: bool = False,
     ) -> None:
         self.concurrency = max(1, concurrency)
         self.rate_limit_rps = max(0.2, rate_limit_rps)
@@ -103,6 +208,7 @@ class SafeAsyncClient:
         )
         self.max_response_bytes = max_response_bytes
         self.max_retries = max(0, max_retries)
+        self.block_private_ips = block_private_ips
         self._sem = asyncio.Semaphore(self.concurrency)
         self._rate_lock = asyncio.Lock()
         self._last_request_ts = 0.0
@@ -182,12 +288,72 @@ class SafeAsyncClient:
         headers = self._sanitize_headers_for_target(url, headers)
         upper_method = method.upper()
         effective_retries = self.max_retries if upper_method in IDEMPOTENT_METHODS else 0
+        use_pinned_urllib = self.block_private_ips and self.transport is None
         last_resp: HttpResponse | None = None
         for attempt in range(effective_retries + 1):
             async with self._sem:
                 await self._throttle()
                 started = time.monotonic()
-                if HAS_HTTPX and self._httpx_client is not None:
+                if use_pinned_urllib or not (HAS_HTTPX and self._httpx_client is not None):
+                    cur_method = upper_method
+                    cur_url = url
+                    cur_headers = headers
+                    cur_params = params
+                    cur_data = data
+                    cur_json = json_body
+                    cur_content = content
+                    hops = 0
+                    while True:
+                        pinned_ip: str | None = None
+                        if self.block_private_ips:
+                            parsed_cur = urllib.parse.urlparse(cur_url)
+                            if parsed_cur.scheme.lower() not in ("http", "https"):
+                                raise ValueError(f"SSRF guard blocked non-HTTP scheme: {parsed_cur.scheme!r}")
+                            port = parsed_cur.port or (443 if parsed_cur.scheme.lower() == "https" else 80)
+                            pinned_ip = resolve_and_validate_host(parsed_cur.hostname or "", port)
+                        last_resp = await asyncio.to_thread(
+                            self._urllib_request,
+                            cur_method,
+                            cur_url,
+                            headers=cur_headers,
+                            params=cur_params,
+                            data=cur_data,
+                            json_body=cur_json,
+                            content=cur_content,
+                            follow_redirects=False if self.block_private_ips else follow_redirects,
+                            timeout=timeout or self.timeout,
+                            started=started,
+                            pinned_ip=pinned_ip,
+                        )
+                        if (
+                            self.block_private_ips
+                            and follow_redirects
+                            and last_resp.status_code in (301, 302, 303, 307, 308)
+                        ):
+                            location = last_resp.header("location")
+                            if not location:
+                                break
+                            if hops >= _MAX_SSRF_REDIRECTS:
+                                raise ValueError(f"Exceeded max redirects ({_MAX_SSRF_REDIRECTS})")
+                            hops += 1
+                            next_url = urllib.parse.urljoin(cur_url, location)
+                            next_scheme = urllib.parse.urlparse(next_url).scheme.lower()
+                            if next_scheme not in ("http", "https"):
+                                raise ValueError(f"SSRF guard blocked redirect to scheme: {next_scheme!r}")
+                            self._check_scope(next_url, bypass_scope=bypass_scope)
+                            cur_headers = self._sanitize_headers_for_target(next_url, cur_headers)
+                            if last_resp.status_code == 303 or (
+                                last_resp.status_code in (301, 302) and cur_method == "POST"
+                            ):
+                                cur_method = "GET"
+                                cur_data = None
+                                cur_json = None
+                                cur_content = None
+                            cur_url = next_url
+                            cur_params = None
+                            continue
+                        break
+                else:
                     async with self._httpx_client.stream(
                         upper_method,
                         url,
@@ -214,20 +380,6 @@ class SafeAsyncClient:
                             raw_headers=raw,
                             elapsed_ms=(time.monotonic() - started) * 1000.0,
                         )
-                else:
-                    last_resp = await asyncio.to_thread(
-                        self._urllib_request,
-                        upper_method,
-                        url,
-                        headers=headers,
-                        params=params,
-                        data=data,
-                        json_body=json_body,
-                        content=content,
-                        follow_redirects=follow_redirects,
-                        timeout=timeout or self.timeout,
-                        started=started,
-                    )
             if last_resp.status_code not in (502, 503, 504) or attempt >= effective_retries:
                 return last_resp
             await asyncio.sleep(0.2 * (attempt + 1))
@@ -247,6 +399,7 @@ class SafeAsyncClient:
         follow_redirects: bool,
         timeout: float,
         started: float,
+        pinned_ip: str | None = None,
     ) -> HttpResponse:
         if params:
             parsed = urllib.parse.urlparse(url)
@@ -279,7 +432,10 @@ class SafeAsyncClient:
 
         req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
         handlers: list[Any] = []
-        if not self.verify_tls:
+        if pinned_ip is not None:
+            sni_host = (urllib.parse.urlparse(url).hostname or "").strip("[]")
+            handlers.extend(_make_pinned_handlers(pinned_ip, self.verify_tls, sni_host))
+        elif not self.verify_tls:
             ctx = ssl.create_default_context()
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE

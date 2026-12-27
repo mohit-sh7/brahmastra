@@ -37,10 +37,12 @@ interface PythonReport {
   tool?: string;
   version?: string;
   target?: string;
+  files_scanned?: number;
   modules_run?: string[];
   executive_summary?: {
     total_findings?: number;
     suppressed_findings?: number;
+    files_scanned?: number;
     total_risk_score?: number;
     counts_by_severity?: Record<string, number>;
   };
@@ -99,16 +101,23 @@ function normalizePythonReport(
   const counts = { critical: 0, high: 0, medium: 0, low: 0 };
   for (const f of findings) counts[f.severity] += 1;
 
+  const realFilesScanned =
+    typeof pyReport.executive_summary?.files_scanned === "number"
+      ? pyReport.executive_summary.files_scanned
+      : typeof pyReport.files_scanned === "number"
+        ? pyReport.files_scanned
+        : 0;
+
   return {
     id: `py-${Date.now().toString(36)}`,
     timestamp: Date.now(),
     durationMs: Date.now() - startedAt,
     target: pyReport.target || fallbackTarget,
-    mode: "drop",
+    mode: mode === "live" ? "url" : "drop",
     activeStaging: false,
     oobCanary: false,
     endpointsCrawled: 0,
-    filesScanned: findings.length,
+    filesScanned: realFilesScanned,
     modulesExecuted: Array.isArray(pyReport.modules_run) ? pyReport.modules_run.length : 0,
     suppressedCount: pyReport.executive_summary?.suppressed_findings ?? 0,
     riskScore: pyReport.executive_summary?.total_risk_score ?? 0,

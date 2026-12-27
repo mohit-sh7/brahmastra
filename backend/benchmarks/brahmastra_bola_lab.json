@@ -2,8 +2,8 @@
   "tool": "Brahmastra",
   "version": "0.2.0",
   "target": "http://127.0.0.1:18091",
-  "started_at": "2026-12-25T12:54:51.529785+00:00",
-  "completed_at": "2026-12-25T12:54:53.756175+00:00",
+  "started_at": "2026-12-27T06:43:19.906404+00:00",
+  "completed_at": "2026-12-27T06:43:22.120339+00:00",
   "modules_run": [
     "Crawler",
     "Module 1",
@@ -16,6 +16,7 @@
   ],
   "executive_summary": {
     "total_findings": 14,
+    "suppressed_findings": 0,
     "total_risk_score": 81.1,
     "counts_by_severity": {
       "CRITICAL": 0,
@@ -254,7 +255,7 @@
       "llm_category": null,
       "confidence": "confirmed",
       "request_proof": "GET http://127.0.0.1:18091/api/orders/101\nCookie: <redacted>",
-      "response_proof": "HTTP 200 (application/json)\n{\"id\": 101, \"owner\": \"alice\", \"email\": \"alice@example.local\", \"total\": 149.0, \"timestamp\": 1798203292552980197, \"request_id\": \"req-5792977035393\"}",
+      "response_proof": "HTTP 200 (application/json)\n{\"id\": 101, \"owner\": \"alice\", \"email\": \"<redacted-email>\", \"total\": 149.0, \"timestamp\": 1798353801050273310, \"request_id\": \"req-27883757465671\"}",
       "metadata": {},
       "fingerprint": "345418478dca9e01"
     },

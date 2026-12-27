@@ -207,10 +207,23 @@ def analyze_python_taint(src: str, rel_path: str) -> list[TaintFinding]:
                 if isinstance(sub, ast.Call):
                     fn = _expr_name(sub.func)
                     sink_meta = PY_SINKS.get(fn)
+                    if sink_meta is None and (
+                        fn.endswith(".execute")
+                        or fn.endswith(".executemany")
+                        or fn.endswith(".executescript")
+                        or fn in ("executemany", "executescript")
+                    ):
+                        sink_meta = ("M2-TAINT-SQLI", f"Untrusted input flows into SQL `{fn}()`")
                     if sink_meta is None:
                         continue
-                    # For execute(), skip parameterized calls (2nd arg params tuple/dict with plain SQL string)
-                    if fn.endswith("execute") and len(sub.args) >= 2 and isinstance(sub.args[0], ast.Constant):
+                    # For SQL execute/executemany/executescript(), skip parameterized calls
+                    # (constant SQL query string with separate params argument).
+                    is_sql_exec = sink_meta[0] == "M2-TAINT-SQLI"
+                    if is_sql_exec and len(sub.args) >= 2 and isinstance(sub.args[0], ast.Constant):
+                        continue
+                    if is_sql_exec and sub.args and isinstance(sub.args[0], ast.Constant) and any(
+                        kw.arg in ("params", "parameters") for kw in sub.keywords
+                    ):
                         continue
                     # For subprocess.*, only flag taint when shell=True OR first command arg is tainted
                     if fn.startswith("subprocess."):

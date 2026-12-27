@@ -11,16 +11,20 @@ endpoints (`/api/github/status`, `/api/github/auth/url`, `/auth/github/start`,
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import html
 import json
 import os
 import secrets
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -30,7 +34,6 @@ from scanner.engine import BUILTIN_CHECK_MODULES, ScanEngine
 from scanner.github_connector import (
     GitHubConnectorError,
     clone_github_repo_snapshot,
-    resolve_github_token,
 )
 from scanner.github_oauth import (
     GitHubOAuthClient,
@@ -43,11 +46,91 @@ from scanner.reporter import redact_sensitive_text, render_json
 
 MAX_BODY_BYTES = 512 * 1024  # 512 KB cap for JSON API requests
 SESSION_COOKIE = "gh_oauth_session"
+OAUTH_STATE_COOKIE = "gh_oauth_state_nonce"
+OAUTH_STATE_TTL_SECONDS = 600
 SESSION_TTL_SECONDS = 7 * 24 * 60 * 60
 
+
+class _RateLimiter:
+    """Thread-safe in-memory sliding-window rate limiter."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._hits: dict[tuple[str, str], deque[float]] = {}
+
+    def allow(self, bucket: str, key: str, limit: int, window_seconds: float = 60.0) -> tuple[bool, int]:
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        full_key = (bucket, key)
+        with self._lock:
+            q = self._hits.setdefault(full_key, deque())
+            while q and q[0] <= cutoff:
+                q.popleft()
+            if len(q) >= max(1, limit):
+                retry_after = max(1, int(window_seconds - (now - q[0])))
+                return False, retry_after
+            q.append(now)
+            return True, 0
+
+    def reset(self) -> None:
+        with self._lock:
+            self._hits.clear()
+
+
 _SESSIONS: dict[str, dict[str, Any]] = {}
+_STATE_BINDINGS: dict[str, tuple[str, float]] = {}
+_STATE_LOCK = threading.Lock()
+_RATE_LIMITER = _RateLimiter()
 _OAUTH_CLIENT: GitHubOAuthClient | None = None
 _OAUTH_CLIENT_KEY: tuple[str, str, str] | None = None
+
+
+def _sha256_hex(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _bind_oauth_state(state: str, nonce: str) -> None:
+    now = time.time()
+    with _STATE_LOCK:
+        expired = [s for s, (_, exp) in _STATE_BINDINGS.items() if exp <= now]
+        for s in expired:
+            _STATE_BINDINGS.pop(s, None)
+        _STATE_BINDINGS[state] = (_sha256_hex(nonce), now + OAUTH_STATE_TTL_SECONDS)
+
+
+def _verify_and_consume_state_binding(state: str | None, cookie_nonce: str | None) -> bool:
+    if not state or not cookie_nonce:
+        return False
+    now = time.time()
+    with _STATE_LOCK:
+        entry = _STATE_BINDINGS.pop(state, None)
+    if not entry:
+        return False
+    expected_hash, expires_at = entry
+    if expires_at <= now:
+        return False
+    return hmac.compare_digest(expected_hash, _sha256_hex(cookie_nonce))
+
+
+def _is_target_allowed_server_side(hostname: str) -> bool:
+    """Verify target hostname against BRAHMASTRA_ALLOWED_TARGETS env allowlist."""
+    raw = os.environ.get("BRAHMASTRA_ALLOWED_TARGETS", "").strip()
+    if not raw:
+        return False
+    host = hostname.strip().lower().rstrip(".")
+    if not host:
+        return False
+    for item in raw.split(","):
+        pat = item.strip().lower().rstrip(".")
+        if not pat:
+            continue
+        if pat.startswith("*."):
+            suffix = pat[1:]  # ".example.com"
+            if host.endswith(suffix) and len(host) > len(suffix):
+                return True
+        elif host == pat:
+            return True
+    return False
 
 
 def _get_redirect_uri(headers: Any = None) -> str:
@@ -63,6 +146,14 @@ def _get_redirect_uri(headers: Any = None) -> str:
         if host:
             return f"{proto}://{host}/auth/callback"
     return "http://127.0.0.1:8080/auth/callback"
+
+
+def _get_app_origin(headers: Any = None) -> str:
+    redirect_uri = _get_redirect_uri(headers)
+    parsed = urllib.parse.urlparse(redirect_uri)
+    if parsed.scheme in ("https", "http") and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}"
+    return ""
 
 
 def _get_oauth_client(headers: Any = None) -> GitHubOAuthClient | None:
@@ -84,9 +175,11 @@ def _get_oauth_client(headers: Any = None) -> GitHubOAuthClient | None:
     return _OAUTH_CLIENT
 
 
-def _render_oauth_callback_html(ok: bool, message: str = "") -> str:
+def _render_oauth_callback_html(ok: bool, message: str = "", target_origin: str = "") -> str:
     safe_msg = html.escape(message)
     payload = json.dumps({"type": "brahmastra:github_oauth", "ok": ok, "error": message or None})
+    resolved_origin = target_origin or _get_app_origin()
+    origin_expr = json.dumps(resolved_origin) if resolved_origin else "window.location.origin"
     status_title = "GitHub Connected" if ok else "GitHub Authorization Failed"
     body_text = "Authorization complete. You can close this window." if ok else (safe_msg or "Authorization failed.")
     return f"""<!doctype html>
@@ -100,7 +193,7 @@ def _render_oauth_callback_html(ok: bool, message: str = "") -> str:
   <script>
     try {{
       if (window.opener) {{
-        window.opener.postMessage({payload}, "*");
+        window.opener.postMessage({payload}, {origin_expr});
         setTimeout(() => window.close(), 400);
       }}
     }} catch (e) {{}}
@@ -168,6 +261,50 @@ class BrahmastraApiHandler(BaseHTTPRequestHandler):
     def _session_cookie_header(self, sid: str, max_age: int) -> tuple[str, str]:
         secure = "; Secure" if self._is_secure() else ""
         return ("Set-Cookie", f"{SESSION_COOKIE}={sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}")
+
+    def _state_cookie_header(self, nonce: str, max_age: int) -> tuple[str, str]:
+        # Always mark OAuth state cookie HttpOnly, Secure, SameSite=Lax scoped to /auth
+        return (
+            "Set-Cookie",
+            f"{OAUTH_STATE_COOKIE}={nonce}; Path=/auth; HttpOnly; Secure; SameSite=Lax; Max-Age={max_age}",
+        )
+
+    def _client_ip(self) -> str:
+        fwd = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        if fwd:
+            return fwd
+        return str(self.client_address[0]) if self.client_address else "unknown"
+
+    def _authenticate_api_caller(self) -> tuple[bool, bool, str]:
+        """Return (authenticated, is_trusted_service_key, identity_key)."""
+        expected_key = os.environ.get("BRAHMASTRA_API_KEY", "").strip()
+        auth_hdr = self.headers.get("Authorization", "")
+        api_key_hdr = self.headers.get("X-API-Key", "").strip()
+        candidate = api_key_hdr
+        if not candidate and auth_hdr.lower().startswith("bearer "):
+            candidate = auth_hdr[7:].strip()
+        if expected_key and candidate and hmac.compare_digest(expected_key, candidate):
+            return True, True, f"apikey:{_sha256_hex(candidate)[:12]}"
+        sid, sess = self._get_session()
+        if sess and sid:
+            viewer = (sess.get("viewer") or {}).get("login") or sid[:12]
+            return True, False, f"session:{viewer}"
+        return False, False, f"ip:{self._client_ip()}"
+
+    def _enforce_rate_limit(self, bucket: str, key: str, env_var: str, default_limit: int) -> bool:
+        try:
+            limit = int(os.environ.get(env_var, str(default_limit)))
+        except ValueError:
+            limit = default_limit
+        allowed, retry_after = _RATE_LIMITER.allow(bucket, key, limit, window_seconds=60.0)
+        if not allowed:
+            self._send_json(
+                429,
+                {"error": "Rate limit exceeded. Please try again later.", "retryAfter": retry_after},
+                extra_headers=[("Retry-After", str(retry_after))],
+            )
+            return False
+        return True
 
     def _read_json(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0") or "0")
@@ -295,13 +432,17 @@ class BrahmastraApiHandler(BaseHTTPRequestHandler):
                 )
                 return
             auth_req = client.begin_authorization()
+            nonce = secrets.token_urlsafe(32)
+            _bind_oauth_state(auth_req.state, nonce)
             self._send_json(
                 200,
                 {"configured": True, "url": auth_req.authorize_url, "redirectUri": redirect_uri},
+                extra_headers=[self._state_cookie_header(nonce, OAUTH_STATE_TTL_SECONDS)],
             )
             return
 
         if path == "/auth/github/start":
+            app_origin = _get_app_origin(self.headers)
             client = _get_oauth_client(self.headers)
             if not client:
                 self._send_html(
@@ -309,21 +450,47 @@ class BrahmastraApiHandler(BaseHTTPRequestHandler):
                     _render_oauth_callback_html(
                         False,
                         "GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET are not configured on the backend.",
+                        target_origin=app_origin,
                     ),
                 )
                 return
             auth_req = client.begin_authorization()
+            nonce = secrets.token_urlsafe(32)
+            _bind_oauth_state(auth_req.state, nonce)
             self.send_response(302)
             self.send_header("Location", auth_req.authorize_url)
+            k, v = self._state_cookie_header(nonce, OAUTH_STATE_TTL_SECONDS)
+            self.send_header(k, v)
             self.end_headers()
             return
 
         if path in ("/auth/callback", "/auth/github/callback"):
+            app_origin = _get_app_origin(self.headers)
+            clear_state_hdr = self._state_cookie_header("", 0)
             client = _get_oauth_client(self.headers)
             if not client:
                 self._send_html(
                     500,
-                    _render_oauth_callback_html(False, "GitHub OAuth credentials are not configured."),
+                    _render_oauth_callback_html(
+                        False,
+                        "GitHub OAuth credentials are not configured.",
+                        target_origin=app_origin,
+                    ),
+                    extra_headers=[clear_state_hdr],
+                )
+                return
+            qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+            received_state = (qs.get("state") or [""])[0].strip()
+            cookie_nonce = self._cookie_value(OAUTH_STATE_COOKIE)
+            if not _verify_and_consume_state_binding(received_state, cookie_nonce):
+                self._send_html(
+                    400,
+                    _render_oauth_callback_html(
+                        False,
+                        "OAuth state verification failed or expired. Please try connecting again.",
+                        target_origin=app_origin,
+                    ),
+                    extra_headers=[clear_state_hdr],
                 )
                 return
             try:
@@ -346,11 +513,18 @@ class BrahmastraApiHandler(BaseHTTPRequestHandler):
                 }
                 self._send_html(
                     200,
-                    _render_oauth_callback_html(True),
-                    extra_headers=[self._session_cookie_header(new_sid, SESSION_TTL_SECONDS)],
+                    _render_oauth_callback_html(True, target_origin=app_origin),
+                    extra_headers=[
+                        clear_state_hdr,
+                        self._session_cookie_header(new_sid, SESSION_TTL_SECONDS),
+                    ],
                 )
             except GitHubOAuthError as exc:
-                self._send_html(400, _render_oauth_callback_html(False, str(exc)))
+                self._send_html(
+                    400,
+                    _render_oauth_callback_html(False, str(exc), target_origin=app_origin),
+                    extra_headers=[clear_state_hdr],
+                )
             return
 
         if path == "/api/github/repos":
@@ -422,6 +596,8 @@ class BrahmastraApiHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/scan/code":
+            if not self._enforce_rate_limit("scan_code", f"ip:{self._client_ip()}", "BRAHMASTRA_CODE_RATE_LIMIT", 20):
+                return
             files = body.get("files")
             if not isinstance(files, list) or not files:
                 self._send_json(400, {"error": "Provide a non-empty 'files' array of {name, content}."})
@@ -468,8 +644,20 @@ class BrahmastraApiHandler(BaseHTTPRequestHandler):
                 _, sess = self._get_session()
                 if sess:
                     tok = sess["token"].access_token
+            # Never fall back to server GITHUB_TOKEN / GH_TOKEN for API callers.
             if not tok:
-                tok = resolve_github_token(None)
+                self._send_json(
+                    401,
+                    {"error": "A caller-supplied GitHub token or authenticated session is required."},
+                )
+                return
+            if not self._enforce_rate_limit(
+                "github_scan",
+                f"tok:{_sha256_hex(tok)[:12]}",
+                "BRAHMASTRA_GITHUB_RATE_LIMIT",
+                10,
+            ):
+                return
             try:
                 with clone_github_repo_snapshot(repo_spec, ref=ref, token=tok) as snap:
                     ctx = ScanContext(source_path=snap.root_path, confirm_ownership=True)
@@ -481,6 +669,12 @@ class BrahmastraApiHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/backend/scan/live":
+            authenticated, is_trusted, identity = self._authenticate_api_caller()
+            if not authenticated:
+                self._send_json(401, {"error": "Authentication is required for live scans."})
+                return
+            if not self._enforce_rate_limit("scan_live", identity, "BRAHMASTRA_LIVE_RATE_LIMIT", 5):
+                return
             if body.get("confirm_ownership") is not True:
                 self._send_json(
                     400,
@@ -488,14 +682,43 @@ class BrahmastraApiHandler(BaseHTTPRequestHandler):
                 )
                 return
             url = str(body.get("url", "")).strip()
-            if not (url.startswith("https://") or url.startswith("http://")):
-                self._send_json(400, {"error": "Only http:// and https:// URLs are supported."})
+            parsed_url = urllib.parse.urlparse(url)
+            if parsed_url.scheme not in ("http", "https") or not parsed_url.hostname:
+                self._send_json(400, {"error": "Only valid http:// and https:// URLs are supported."})
                 return
+            hostname = parsed_url.hostname.lower()
+            if not _is_target_allowed_server_side(hostname):
+                self._send_json(
+                    403,
+                    {
+                        "error": (
+                            f"Target ownership could not be verified server-side for '{hostname}'. "
+                            "Add the host to BRAHMASTRA_ALLOWED_TARGETS."
+                        )
+                    },
+                )
+                return
+            # Untrusted callers can only run passive scans scoped strictly to the target hostname.
+            if is_trusted:
+                active_mode = body.get("active_mode") is True
+                oob_enabled = body.get("oob") is True
+                raw_scopes = body.get("scope_hosts")
+                scope_hosts = (
+                    [h.strip().lower() for h in raw_scopes if isinstance(h, str) and h.strip()]
+                    if isinstance(raw_scopes, list)
+                    else [hostname]
+                ) or [hostname]
+            else:
+                active_mode = False
+                oob_enabled = False
+                scope_hosts = [hostname]
             ctx = ScanContext(
                 target_url=url,
                 confirm_ownership=True,
-                active_mode=body.get("active_mode") is True,
-                oob_enabled=False,
+                active_mode=active_mode,
+                oob_enabled=oob_enabled,
+                scope_hosts=scope_hosts,
+                block_private_ips=True,
             )
             result = asyncio.run(ScanEngine().run(ctx))
             self._send_json(200, render_json(result))

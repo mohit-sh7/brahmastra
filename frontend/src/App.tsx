@@ -1,14 +1,29 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, MotionConfig, motion } from "framer-motion";
 import { SpaceBackground, SpaceFlightMode } from "@/src/components/SpaceBackground";
 import { TargetConsole } from "@/src/components/TargetConsole";
-import { ScanTelemetryView } from "@/src/components/ScanTelemetryView";
-import { ResultsWorkbench } from "@/src/components/ResultsWorkbench";
-import { HistoryView, MethodologyView, ModulesView } from "@/src/components/SecondaryViews";
 import { IntroSequence } from "@/src/components/IntroSequence";
-import { GitHubConnectView } from "@/src/components/GitHubConnectView";
 import { useFirebaseAuth } from "@/src/components/FirebaseProvider";
 import { SCAN_MODULES } from "@/src/data/modules";
+
+const ScanTelemetryView = lazy(() =>
+  import("@/src/components/ScanTelemetryView").then((m) => ({ default: m.ScanTelemetryView }))
+);
+const ResultsWorkbench = lazy(() =>
+  import("@/src/components/ResultsWorkbench").then((m) => ({ default: m.ResultsWorkbench }))
+);
+const HistoryView = lazy(() =>
+  import("@/src/components/SecondaryViews").then((m) => ({ default: m.HistoryView }))
+);
+const ModulesView = lazy(() =>
+  import("@/src/components/SecondaryViews").then((m) => ({ default: m.ModulesView }))
+);
+const MethodologyView = lazy(() =>
+  import("@/src/components/SecondaryViews").then((m) => ({ default: m.MethodologyView }))
+);
+const GitHubConnectView = lazy(() =>
+  import("@/src/components/GitHubConnectView").then((m) => ({ default: m.GitHubConnectView }))
+);
 import {
   calculateRiskScore,
   deleteHistoryItem,
@@ -729,6 +744,13 @@ export default function App() {
               </button>
             </div>
           )}
+          <Suspense
+            fallback={
+              <div className="flex min-h-[240px] items-center justify-center text-xs text-[#8A94A6]">
+                Loading module...
+              </div>
+            }
+          >
           <AnimatePresence mode="wait">
             {view === "console" && stage === "idle" && (
               <motion.section
@@ -869,6 +891,7 @@ export default function App() {
 
             {view === "methodology" && <MethodologyView key="view-methodology" />}
           </AnimatePresence>
+          </Suspense>
         </main>
       </div>
     </MotionConfig>

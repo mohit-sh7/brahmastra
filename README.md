@@ -7,7 +7,7 @@
 Web Apps · APIs / GraphQL / JWT · Two-Account IDOR/BOLA · Multi-Language Taint SAST · IaC Attack Paths · Supply-Chain Reachability · AI/LLM Security · Firestore Rules
 
 [![CI](https://github.com/mohit-sh7/brahmastra/actions/workflows/ci.yml/badge.svg)](https://github.com/mohit-sh7/brahmastra/actions/workflows/ci.yml)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](backend/pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Zero Dependencies](https://img.shields.io/badge/runtime-stdlib%20fallback-blue)](#installation)
 [![Standards](https://img.shields.io/badge/standards-OWASP%20%7C%20CWE%20%7C%20CVSS%203.1%20%7C%20LLM%20Top%2010-orange)](#output-schema--reporting)
@@ -31,7 +31,7 @@ Web Apps · APIs / GraphQL / JWT · Two-Account IDOR/BOLA · Multi-Language Tain
 - **Graph-based IaC chaining & Firestore Rules verification:** Escalates chained misconfigurations (`public ingress → privileged workload → wildcard IAM`), and tests Firebase Firestore Security Rules in a loopback emulator (`demo-` projects only) with **verified** snippet suggestions.
 - **CI-ready, proof-backed & redacted reports:** Exports **JSON**, **SARIF 2.1.0**, **Markdown**, and **HTML** with `confidence` levels, redacted proofs, dynamic code-fence escaping, historical diffing, and `--ci --fail-on <SEVERITY>` gating.
 
-> **Links:** [`examples/sample_report.md`](examples/sample_report.md) · [`examples/sample_report.json`](examples/sample_report.json) · [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) · [`benchmarks/README.md`](benchmarks/README.md) · [`.github/workflows/ci.yml`](.github/workflows/ci.yml) · [`LICENSE`](LICENSE)
+> **Links:** [`examples/sample_report.md`](backend/examples/sample_report.md) · [`examples/sample_report.json`](backend/examples/sample_report.json) · [`benchmarks/RESULTS.md`](backend/benchmarks/RESULTS.md) · [`benchmarks/README.md`](backend/benchmarks/README.md) · [`.github/workflows/ci.yml`](.github/workflows/ci.yml) · [`LICENSE`](LICENSE)
 
 ---
 
@@ -39,19 +39,19 @@ Web Apps · APIs / GraphQL / JWT · Two-Account IDOR/BOLA · Multi-Language Tain
 
 | Module | File | Capabilities | Default Mode |
 | :--- | :--- | :--- | :--- |
-| **0 · Crawler** | [`mod0_crawler.py`](scanner/checks/mod0_crawler.py) | BFS HTML crawler, form/CSRF extraction, SQLite resume, JS bundle route/param extraction (`/api/*`, `/graphql`, `/openapi.json`), optional Playwright SPA hook | Passive |
-| **1 · Web & Injection** | [`mod1_headers_tls.py`](scanner/checks/mod1_headers_tls.py)<br>[`mod1_exposure_methods.py`](scanner/checks/mod1_exposure_methods.py)<br>[`mod1_injection_probes.py`](scanner/checks/mod1_injection_probes.py) | HTTPS/TLS, HSTS/CSP/XFO/XCTO/Referrer, cookies, CORS, sensitive files (no raw body snippets stored), directory listing, risky methods, open redirect, Host header, XSS/SQLi/traversal/CMDi, **boolean-differential blind SQLi**, jitter-adjusted timing delta, optional Playwright DOM XSS hook | Passive (benign probes) |
-| **2 · Source, Taint & IaC** | [`mod2_source_scan.py`](scanner/checks/mod2_source_scan.py)<br>[`mod2_ast_sast.py`](scanner/checks/mod2_ast_sast.py)<br>[`mod2_git_secrets.py`](scanner/checks/mod2_git_secrets.py)<br>[`mod2_iac_scan.py`](scanner/checks/mod2_iac_scan.py)<br>[`taint.py`](scanner/taint.py) | Regex secrets, `.env`/`.git` exposure check, unpinned deps, Python AST SAST, **Source → Sanitizer → Sink taint tracking** (Python + JS/TS/Go/Java/PHP, optional `tree-sitter` hook), Shannon entropy, hardened git history scan, opt-in read-only **secret liveness verifier** (Slack/GitHub), Dockerfile/K8s/Terraform + **IaC attack-path chaining** | Passive (git history opt-in) |
-| **3 · Rate-Limit** | [`mod3_rate_limit.py`](scanner/checks/mod3_rate_limit.py) | Throttled, capped login lockout / CAPTCHA / rate-limit check (never guesses real passwords) | Opt-in (`--test-brute-force`) |
-| **4 · Auth & Session** | [`mod4_auth_session.py`](scanner/checks/mod4_auth_session.py) | Two-account IDOR/BOLA (structural JSON diff), privilege escalation, logout invalidation, auto-login (`env:VAR`), synthetic CRUD lifecycle + cleanup | Passive / `--active-mode` |
-| **5 · API Security** | [`mod5_api_security.py`](scanner/checks/mod5_api_security.py) | OpenAPI discovery & unauth probes, GraphQL introspection / depth / batching, JWT analysis (`alg:none`, expiry, weak secrets), mass assignment | Passive |
-| **6 · SSRF** | [`mod6_ssrf.py`](scanner/checks/mod6_ssrf.py) | Per-probe unique OOB canary tokens, structural rejection + baseline diff filtering on URL/webhook params | Passive / `--oob` |
-| **7 · File Upload** | [`mod7_file_upload.py`](scanner/checks/mod7_file_upload.py) | Benign marker upload validation, extension/MIME mismatch, active inline-serve & cleanup lifecycle | `--active-mode` |
-| **8 · Supply Chain & Infra** | [`mod8_deps_infra.py`](scanner/checks/mod8_deps_infra.py) | 7 lockfiles (`requirements.txt`, `poetry.lock`, `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `Cargo.lock`, `go.sum`), OSV batch + detail lookup, offline advisory DB, **import-graph CVE reachability**, **CISA KEV & EPSS enrichment**, TLS/cipher grading, dangling CNAME | Offline / `--osv-online` / `--check-dns` |
-| **9 · Business Logic** | [`mod9_business_logic.py`](scanner/checks/mod9_business_logic.py) | Guided manual checklist from discovered routes, active negative-quantity & duplicate-coupon checks, **capped 5-request concurrent coupon race-condition burst** | Checklist / `--active-mode` |
-| **10 · AI / LLM Security** | [`mod10_llm_security.py`](scanner/checks/mod10_llm_security.py) | OWASP LLM Top 10 probes (direct/indirect injection, system-prompt leakage, jailbreaks, tool-call guardrails, insecure output), JSON dot-path adapters, multi-turn check | Opt-in (`--test-ai-endpoint`) |
-| **11 · Custom Rules** | [`mod11_custom_rules.py`](scanner/checks/mod11_custom_rules.py) | Declarative JSON rules (status, body, regex, headers) with 2 MB file size cap | Opt-in (`--rules-file`) |
-| **12 · Firestore Rules** | [`mod12_firestore_rules.py`](scanner/checks/mod12_firestore_rules.py) | Loopback emulator-only (`demo-` project ID) cross-user read/list/create/update/delete matrix, `create` + `update` protected-field escalation, filtered `:runQuery` owner list check, targeted snippet fix re-verified against **all** checks | Opt-in (`--firestore-rules` + `--rules-config`) |
+| **0 · Crawler** | [`mod0_crawler.py`](backend/scanner/checks/mod0_crawler.py) | BFS HTML crawler, form/CSRF extraction, SQLite resume, JS bundle route/param extraction (`/api/*`, `/graphql`, `/openapi.json`), optional Playwright SPA hook | Passive |
+| **1 · Web & Injection** | [`mod1_headers_tls.py`](backend/scanner/checks/mod1_headers_tls.py)<br>[`mod1_exposure_methods.py`](backend/scanner/checks/mod1_exposure_methods.py)<br>[`mod1_injection_probes.py`](backend/scanner/checks/mod1_injection_probes.py) | HTTPS/TLS, HSTS/CSP/XFO/XCTO/Referrer, cookies, CORS, sensitive files (no raw body snippets stored), directory listing, risky methods, open redirect, Host header, XSS/SQLi/traversal/CMDi, **boolean-differential blind SQLi**, jitter-adjusted timing delta, optional Playwright DOM XSS hook | Passive (benign probes) |
+| **2 · Source, Taint & IaC** | [`mod2_source_scan.py`](backend/scanner/checks/mod2_source_scan.py)<br>[`mod2_ast_sast.py`](backend/scanner/checks/mod2_ast_sast.py)<br>[`mod2_git_secrets.py`](backend/scanner/checks/mod2_git_secrets.py)<br>[`mod2_iac_scan.py`](backend/scanner/checks/mod2_iac_scan.py)<br>[`taint.py`](backend/scanner/taint.py) | Regex secrets, `.env`/`.git` exposure check, unpinned deps, Python AST SAST, **Source → Sanitizer → Sink taint tracking** (Python + JS/TS/Go/Java/PHP, optional `tree-sitter` hook), Shannon entropy, hardened git history scan, opt-in read-only **secret liveness verifier** (Slack/GitHub), Dockerfile/K8s/Terraform + **IaC attack-path chaining** | Passive (git history opt-in) |
+| **3 · Rate-Limit** | [`mod3_rate_limit.py`](backend/scanner/checks/mod3_rate_limit.py) | Throttled, capped login lockout / CAPTCHA / rate-limit check (never guesses real passwords) | Opt-in (`--test-brute-force`) |
+| **4 · Auth & Session** | [`mod4_auth_session.py`](backend/scanner/checks/mod4_auth_session.py) | Two-account IDOR/BOLA (structural JSON diff), privilege escalation, logout invalidation, auto-login (`env:VAR`), synthetic CRUD lifecycle + cleanup | Passive / `--active-mode` |
+| **5 · API Security** | [`mod5_api_security.py`](backend/scanner/checks/mod5_api_security.py) | OpenAPI discovery & unauth probes, GraphQL introspection / depth / batching, JWT analysis (`alg:none`, expiry, weak secrets), mass assignment | Passive |
+| **6 · SSRF** | [`mod6_ssrf.py`](backend/scanner/checks/mod6_ssrf.py) | Per-probe unique OOB canary tokens, structural rejection + baseline diff filtering on URL/webhook params | Passive / `--oob` |
+| **7 · File Upload** | [`mod7_file_upload.py`](backend/scanner/checks/mod7_file_upload.py) | Benign marker upload validation, extension/MIME mismatch, active inline-serve & cleanup lifecycle | `--active-mode` |
+| **8 · Supply Chain & Infra** | [`mod8_deps_infra.py`](backend/scanner/checks/mod8_deps_infra.py) | 7 lockfiles (`requirements.txt`, `poetry.lock`, `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `Cargo.lock`, `go.sum`), OSV batch + detail lookup, offline advisory DB, **import-graph CVE reachability**, **CISA KEV & EPSS enrichment**, TLS/cipher grading, dangling CNAME | Offline / `--osv-online` / `--check-dns` |
+| **9 · Business Logic** | [`mod9_business_logic.py`](backend/scanner/checks/mod9_business_logic.py) | Guided manual checklist from discovered routes, active negative-quantity & duplicate-coupon checks, **capped 5-request concurrent coupon race-condition burst** | Checklist / `--active-mode` |
+| **10 · AI / LLM Security** | [`mod10_llm_security.py`](backend/scanner/checks/mod10_llm_security.py) | OWASP LLM Top 10 probes (direct/indirect injection, system-prompt leakage, jailbreaks, tool-call guardrails, insecure output), JSON dot-path adapters, multi-turn check | Opt-in (`--test-ai-endpoint`) |
+| **11 · Custom Rules** | [`mod11_custom_rules.py`](backend/scanner/checks/mod11_custom_rules.py) | Declarative JSON rules (status, body, regex, headers) with 2 MB file size cap | Opt-in (`--rules-file`) |
+| **12 · Firestore Rules** | [`mod12_firestore_rules.py`](backend/scanner/checks/mod12_firestore_rules.py) | Loopback emulator-only (`demo-` project ID) cross-user read/list/create/update/delete matrix, `create` + `update` protected-field escalation, filtered `:runQuery` owner list check, targeted snippet fix re-verified against **all** checks | Opt-in (`--firestore-rules` + `--rules-config`) |
 
 ---
 
@@ -73,7 +73,7 @@ pip install -e ".[dev]"
 docker compose up --build
 ```
 
-Runs [`demo/vulnerable_app.py`](demo/vulnerable_app.py) (host port bound strictly to `127.0.0.1:8080:8080`) and scans it with Brahmastra running as a non-root container user.
+Runs [`demo/vulnerable_app.py`](backend/demo/vulnerable_app.py) (host port bound strictly to `127.0.0.1:8080:8080`) and scans it with Brahmastra running as a non-root container user.
 
 ### Run the Test Suite
 
@@ -249,7 +249,7 @@ Brahmastra treats scanned source code, target servers, and their responses as **
 
 ## Benchmarks
 
-See [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) for the hand-verified BOLA/Web lab results and [`benchmarks/README.md`](benchmarks/README.md) for live OWASP Juice Shop / DVWA vs. OWASP ZAP comparison commands.
+See [`benchmarks/RESULTS.md`](backend/benchmarks/RESULTS.md) for the hand-verified BOLA/Web lab results and [`benchmarks/README.md`](backend/benchmarks/README.md) for live OWASP Juice Shop / DVWA vs. OWASP ZAP comparison commands.
 
 - **BOLA/Web lab:** **8/10 hits · 3/3 confirmed IDOR/BOLA · 2/10 misses · 0/3 decoy false positives**
 
@@ -340,8 +340,8 @@ Every finding carries a stable `fingerprint` (for diffing), `confidence`, `owasp
 ## Guide for AI Agents & Coding Assistants
 
 1. **Defensive & authorized only:** Never run live-target scans without `--confirm-ownership` on the CLI. Active checks (`--active-mode`) use only synthetic `brahmastra_test_*` records and attempt automatic cleanup.
-2. **No exploit payloads or webshells:** Plugins use benign markers, error/differential heuristics, taint/AST/regex analysis, or self-hosted OOB canary tokens ([`scanner/oob.py`](scanner/oob.py)).
-3. **Adding a new check plugin:** Create `scanner/checks/mod_custom_example.py` subclassing `BaseCheck`. For built-in checks, add the module name to `BUILTIN_CHECK_MODULES` in [`scanner/engine.py`](scanner/engine.py) (otherwise pass `--allow-custom-plugins` on the CLI).
+2. **No exploit payloads or webshells:** Plugins use benign markers, error/differential heuristics, taint/AST/regex analysis, or self-hosted OOB canary tokens ([`scanner/oob.py`](backend/scanner/oob.py)).
+3. **Adding a new check plugin:** Create `scanner/checks/mod_custom_example.py` subclassing `BaseCheck`. For built-in checks, add the module name to `BUILTIN_CHECK_MODULES` in [`scanner/engine.py`](backend/scanner/engine.py) (otherwise pass `--allow-custom-plugins` on the CLI).
 4. **Canonical CLI contract:** Use `python3 cli.py`, parse `--out report.json` for programmatic triage or `--out report.sarif` for GitHub Code Scanning, and gate CI with `--ci --fail-on <INFO|LOW|MEDIUM|HIGH|CRITICAL>` (`0` = pass, `1` = threshold breached / Module 12 setup error, `2` = CLI/ownership/safety validation error).
 5. **Verify every change:**
    ```bash

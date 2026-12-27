@@ -163,6 +163,7 @@ class ScanContext:
     rate_limit_rps: float = 10.0
     timeout: float = 8.0
     verify_tls: bool = True
+    block_private_ips: bool = False
     # Shared discovery cache populated by checks as they run
     discovered_endpoints: set[str] = field(default_factory=set)
     discovered_params: dict[str, set[str]] = field(default_factory=dict)

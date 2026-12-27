@@ -34,7 +34,7 @@ export interface ServerScanReport {
   timestamp: number;
   durationMs: number;
   target: string;
-  mode: "drop";
+  mode: "drop" | "url" | "llm";
   activeStaging: boolean;
   oobCanary: boolean;
   endpointsCrawled: number;

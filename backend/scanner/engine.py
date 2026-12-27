@@ -162,6 +162,7 @@ class ScanEngine:
                 allowed_hosts=allowed_hosts,
                 auth_hosts=auth_hosts,
                 auth_origins=auth_origins,
+                block_private_ips=ctx.block_private_ips,
             ) as client:
                 try:
                     order_groups: dict[int, list[BaseCheck]] = {}

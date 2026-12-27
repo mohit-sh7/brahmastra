@@ -1,5 +1,8 @@
 import express from "express";
 import cookieParser from "cookie-parser";
+import crypto from "node:crypto";
+import http from "node:http";
+import https from "node:https";
 import path from "path";
 import dns from "dns/promises";
 import net from "net";
@@ -305,9 +308,134 @@ app.get("/api/backend/status", async (_req, res) => {
   res.json(status);
 });
 
+const rateBuckets = new Map<string, number[]>();
+
+function enforceRateLimit(
+  req: express.Request,
+  res: express.Response,
+  bucket: string,
+  identity: string,
+  limit: number,
+  windowMs = 60_000
+): boolean {
+  const now = Date.now();
+  const key = `${bucket}:${identity}`;
+  const cutoff = now - windowMs;
+  const hits = (rateBuckets.get(key) || []).filter((ts) => ts > cutoff);
+  if (hits.length >= Math.max(1, limit)) {
+    const retryAfter = Math.max(1, Math.ceil((windowMs - (now - hits[0])) / 1000));
+    res.setHeader("Retry-After", String(retryAfter));
+    res.status(429).json({ error: "Rate limit exceeded. Please try again later.", retryAfter });
+    return false;
+  }
+  hits.push(now);
+  rateBuckets.set(key, hits);
+  return true;
+}
+
+function authenticateApiCaller(req: express.Request): {
+  authenticated: boolean;
+  trusted: boolean;
+  identity: string;
+} {
+  const expectedKey = (process.env["BRAHMASTRA_API_KEY"] || "").trim();
+  const authHdr = String(req.headers["authorization"] || "");
+  const apiKeyHdr = String(req.headers["x-api-key"] || "").trim();
+  const candidate = apiKeyHdr || (authHdr.toLowerCase().startsWith("bearer ") ? authHdr.slice(7).trim() : "");
+  if (expectedKey && candidate) {
+    const expectedBuf = Buffer.from(expectedKey, "utf8");
+    const actualBuf = Buffer.from(candidate, "utf8");
+    if (expectedBuf.length === actualBuf.length && crypto.timingSafeEqual(expectedBuf, actualBuf)) {
+      const digest = crypto.createHash("sha256").update(candidate).digest("hex").slice(0, 12);
+      return { authenticated: true, trusted: true, identity: `apikey:${digest}` };
+    }
+  }
+  const sid = req.cookies?.[GITHUB_SESSION_COOKIE] as string | undefined;
+  const session = getSession(sid);
+  if (session && sid) {
+    const login = session.viewer?.login || sid.slice(0, 12);
+    return { authenticated: true, trusted: false, identity: `session:${login}` };
+  }
+  return { authenticated: false, trusted: false, identity: `ip:${req.ip || "unknown"}` };
+}
+
+function isTargetAllowedServerSide(hostname: string): boolean {
+  const raw = (process.env["BRAHMASTRA_ALLOWED_TARGETS"] || "").trim();
+  if (!raw) return false;
+  const host = hostname.trim().toLowerCase().replace(/\.+$/, "");
+  if (!host) return false;
+  return raw.split(",").some((entry) => {
+    const pat = entry.trim().toLowerCase().replace(/\.+$/, "");
+    if (!pat) return false;
+    if (pat.startsWith("*.")) {
+      const suffix = pat.slice(1);
+      return host.endsWith(suffix) && host.length > suffix.length;
+    }
+    return host === pat;
+  });
+}
+
+function pinnedHeadRequest(
+  target: URL,
+  pinnedIp: string,
+  family: 4 | 6,
+  timeoutMs = 5000
+): Promise<{ status: number; headers: Record<string, string> }> {
+  return new Promise((resolve, reject) => {
+    const isHttps = target.protocol === "https:";
+    const mod = isHttps ? https : http;
+    const port = target.port ? Number(target.port) : isHttps ? 443 : 80;
+    const req = mod.request(
+      {
+        host: target.hostname,
+        port,
+        path: `${target.pathname || "/"}${target.search || ""}`,
+        method: "HEAD",
+        timeout: timeoutMs,
+        servername: isHttps ? target.hostname : undefined,
+        headers: {
+          Host: target.host,
+          "User-Agent": "BRAHMASTRA-Passive-Header-Audit/1.0",
+        },
+        // Connect strictly to the IP that passed SSRF validation (prevents DNS rebinding).
+        lookup: (_hostname, opts, cb) => {
+          if (typeof opts === "object" && opts && opts.all) {
+            cb(null, [{ address: pinnedIp, family }]);
+          } else {
+            cb(null, pinnedIp, family);
+          }
+        },
+      },
+      (resp) => {
+        const headers: Record<string, string> = {};
+        for (const [k, v] of Object.entries(resp.headers)) {
+          const val = Array.isArray(v) ? v.join(", ") : String(v ?? "");
+          headers[k.toLowerCase()] = val.slice(0, 320);
+        }
+        resp.resume();
+        resolve({ status: resp.statusCode ?? 0, headers });
+      }
+    );
+    req.on("timeout", () => {
+      req.destroy(new Error("Request timed out"));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
 app.post("/api/backend/scan/live", async (req, res) => {
   if (!isAllowedRequestOrigin(req.headers.origin)) {
     res.status(403).json({ error: "Forbidden origin." });
+    return;
+  }
+  const caller = authenticateApiCaller(req);
+  if (!caller.authenticated) {
+    res.status(401).json({ error: "Authentication is required for live scans." });
+    return;
+  }
+  const liveLimit = Number(process.env["BRAHMASTRA_LIVE_RATE_LIMIT"] || "5");
+  if (!enforceRateLimit(req, res, "scan_live", caller.identity, Number.isFinite(liveLimit) ? liveLimit : 5)) {
     return;
   }
   if (req.body?.confirm_ownership !== true) {
@@ -328,15 +456,26 @@ app.post("/api/backend/scan/live", async (req, res) => {
     res.status(400).json({ error: "Only http:// and https:// URLs are supported." });
     return;
   }
+  if (!isTargetAllowedServerSide(parsed.hostname)) {
+    res.status(403).json({
+      error: `Target ownership could not be verified server-side for '${parsed.hostname}'. Add the host to BRAHMASTRA_ALLOWED_TARGETS.`,
+    });
+    return;
+  }
+  // Ignore caller-supplied active_mode, oob, and scope_hosts for untrusted users.
+  const activeMode = caller.trusted ? req.body?.active_mode === true : false;
+  const oob = caller.trusted ? req.body?.oob === true : false;
+  const scopeHosts =
+    caller.trusted && Array.isArray(req.body?.scope_hosts)
+      ? req.body.scope_hosts.filter((h: unknown): h is string => typeof h === "string" && h.trim().length > 0)
+      : [parsed.hostname];
   try {
     const report = await runPythonLiveScan({
       url: parsed.toString(),
       confirmOwnership: true,
-      activeMode: req.body?.active_mode === true,
-      oob: req.body?.oob === true,
-      scopeHosts: Array.isArray(req.body?.scope_hosts)
-        ? req.body.scope_hosts.filter((h: unknown): h is string => typeof h === "string")
-        : [parsed.hostname],
+      activeMode,
+      oob,
+      scopeHosts: scopeHosts.length ? scopeHosts : [parsed.hostname],
     });
     res.json({ report, engine: "python" });
   } catch (err) {
@@ -381,6 +520,23 @@ function makeFingerprint(seed: string): string {
 }
 
 app.post("/api/scan/passive", async (req, res) => {
+  const caller = authenticateApiCaller(req);
+  if (!caller.authenticated) {
+    res.status(401).json({
+      reachable: false,
+      url: String(req.body?.url || ""),
+      headers: {},
+      elapsedMs: 0,
+      error: "Authentication is required for passive header scans.",
+      findings: [],
+    });
+    return;
+  }
+  const passiveLimit = Number(process.env["BRAHMASTRA_PASSIVE_RATE_LIMIT"] || "15");
+  if (!enforceRateLimit(req, res, "scan_passive", caller.identity, Number.isFinite(passiveLimit) ? passiveLimit : 15)) {
+    return;
+  }
+
   const rawUrl = String(req.body?.url || "").trim();
   const started = Date.now();
 
@@ -397,7 +553,7 @@ app.post("/api/scan/passive", async (req, res) => {
     return;
   }
 
-  if (parsed.hostname.toLowerCase() === "localhost") {
+  if (parsed.hostname.toLowerCase() === "localhost" || parsed.hostname.toLowerCase().endsWith(".localhost")) {
     res.json({
       reachable: false,
       url: rawUrl,
@@ -423,20 +579,10 @@ app.post("/api/scan/passive", async (req, res) => {
       return;
     }
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
-    const response = await fetch(parsed.toString(), {
-      method: "HEAD",
-      redirect: "manual",
-      signal: controller.signal,
-      headers: { "User-Agent": "BRAHMASTRA-Passive-Header-Audit/1.0" },
-    });
-    clearTimeout(timer);
-
-    const headers: Record<string, string> = {};
-    response.headers.forEach((v, k) => {
-      headers[k.toLowerCase()] = v.slice(0, 320);
-    });
+    const pinned = lookup[0];
+    const family: 4 | 6 = pinned.family === 6 ? 6 : 4;
+    const response = await pinnedHeadRequest(parsed, pinned.address, family, 5000);
+    const headers = response.headers;
 
     const findings = [];
     const headerSummary = Object.entries(headers)

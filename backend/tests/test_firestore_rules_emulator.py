@@ -80,5 +80,94 @@ class TestFirestoreRulesRealEmulator(unittest.TestCase):
         self.assertEqual(findings, [], f"Expected zero findings on fixed rules, got: {[f.id for f in findings]}")
 
 
+@unittest.skipUnless(EMULATOR_HOST, "FIRESTORE_EMULATOR_HOST not set; run in CI job or with local Firestore Emulator.")
+class TestFrontendFirestoreRulesListValidation(unittest.TestCase):
+    """Verify frontend/firestore.rules validates every item in ignoreRules (0..49)."""
+
+    def _load_frontend_rules(self) -> None:
+        import json
+        import urllib.request
+
+        rules_path = PROJECT_ROOT.parent / "frontend" / "firestore.rules"
+        rules_src = rules_path.read_text(encoding="utf-8")
+        req = urllib.request.Request(
+            f"http://{EMULATOR_HOST}/emulator/v1/projects/demo-brahmastra:securityRules",
+            data=json.dumps({"rules": {"files": [{"name": "firestore.rules", "content": rules_src}]}}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="PUT",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            self.assertEqual(resp.status, 200)
+
+    def _create_scan_summary(self, scan_id: str, ignore_rules: list) -> int:
+        import base64
+        import json
+        import urllib.error
+        import urllib.request
+
+        def _b64(obj):
+            return base64.urlsafe_b64encode(json.dumps(obj).encode("utf-8")).rstrip(b"=").decode("ascii")
+
+        token = f"{_b64({'alg': 'none', 'typ': 'JWT'})}.{_b64({'user_id': 'alice', 'sub': 'alice', 'email_verified': True})}."
+        doc_path = f"projects/demo-brahmastra/databases/(default)/documents/users/alice/scans/{scan_id}"
+
+        def _str_val(v):
+            return {"stringValue": v} if isinstance(v, str) else {"integerValue": str(v)}
+
+        payload = {
+            "writes": [
+                {
+                    "update": {
+                        "name": doc_path,
+                        "fields": {
+                            "ownerId": {"stringValue": "alice"},
+                            "scanId": {"stringValue": scan_id},
+                            "target": {"stringValue": "https://example.test"},
+                            "mode": {"stringValue": "url"},
+                            "activeStaging": {"booleanValue": False},
+                            "oobCanary": {"booleanValue": False},
+                            "durationMs": {"integerValue": "100"},
+                            "endpointsCrawled": {"integerValue": "1"},
+                            "filesScanned": {"integerValue": "0"},
+                            "modulesExecuted": {"integerValue": "1"},
+                            "suppressedCount": {"integerValue": "0"},
+                            "riskScore": {"integerValue": "0"},
+                            "newCount": {"integerValue": "0"},
+                            "openCount": {"integerValue": "0"},
+                            "fixedCount": {"integerValue": "0"},
+                            "findingsCount": {"integerValue": "0"},
+                            "criticalCount": {"integerValue": "0"},
+                            "highCount": {"integerValue": "0"},
+                            "ignoreRules": {"arrayValue": {"values": [_str_val(x) for x in ignore_rules]}},
+                        },
+                    },
+                    "updateTransforms": [
+                        {"fieldPath": "createdAt", "setToServerValue": "REQUEST_TIME"},
+                        {"fieldPath": "updatedAt", "setToServerValue": "REQUEST_TIME"},
+                    ],
+                }
+            ]
+        }
+        req = urllib.request.Request(
+            f"http://{EMULATOR_HOST}/v1/projects/demo-brahmastra/databases/(default)/documents:commit",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status
+        except urllib.error.HTTPError as exc:
+            return exc.code
+
+    def test_rejects_invalid_non_first_list_items_and_accepts_valid_list(self):
+        self._load_frontend_rules()
+        self.assertEqual(self._create_scan_summary("scan-valid", ["r0", "r1"]), 200)
+        self.assertEqual(self._create_scan_summary("scan-bad-type", ["r0", 123]), 403)
+        self.assertEqual(self._create_scan_summary("scan-bad-len", ["r0", "x" * 201]), 403)
+        bad_last = ["ok"] * 49 + ["x" * 201]
+        self.assertEqual(self._create_scan_summary("scan-bad-last", bad_last), 403)
+
+
 if __name__ == "__main__":
     unittest.main()

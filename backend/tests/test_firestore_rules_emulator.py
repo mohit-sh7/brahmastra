@@ -99,16 +99,14 @@ class TestFrontendFirestoreRulesListValidation(unittest.TestCase):
         with urllib.request.urlopen(req, timeout=10) as resp:
             self.assertEqual(resp.status, 200)
 
-    def _create_scan_summary(self, scan_id: str, ignore_rules: list) -> int:
-        import base64
+    def _create_scan_summary(self, scan_id: str, ignore_rules: list) -> tuple[int, str]:
         import json
         import urllib.error
         import urllib.request
 
-        def _b64(obj):
-            return base64.urlsafe_b64encode(json.dumps(obj).encode("utf-8")).rstrip(b"=").decode("ascii")
+        from scanner.checks.mod12_firestore_rules import make_emulator_jwt
 
-        token = f"{_b64({'alg': 'none', 'typ': 'JWT'})}.{_b64({'user_id': 'alice', 'sub': 'alice', 'email_verified': True})}."
+        token = make_emulator_jwt("demo-brahmastra", "alice", "alice@example.test")
         doc_path = f"projects/demo-brahmastra/databases/(default)/documents/users/alice/scans/{scan_id}"
 
         def _str_val(v):
@@ -156,17 +154,21 @@ class TestFrontendFirestoreRulesListValidation(unittest.TestCase):
         )
         try:
             with urllib.request.urlopen(req, timeout=10) as resp:
-                return resp.status
+                return resp.status, resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
-            return exc.code
+            return exc.code, exc.read().decode("utf-8", errors="replace")
 
     def test_rejects_invalid_non_first_list_items_and_accepts_valid_list(self):
         self._load_frontend_rules()
-        self.assertEqual(self._create_scan_summary("scan-valid", ["r0", "r1"]), 200)
-        self.assertEqual(self._create_scan_summary("scan-bad-type", ["r0", 123]), 403)
-        self.assertEqual(self._create_scan_summary("scan-bad-len", ["r0", "x" * 201]), 403)
+        st, body = self._create_scan_summary("scan-valid", ["r0", "r1"])
+        self.assertEqual(st, 200, f"Expected 200 for valid list, got {st}: {body}")
+        st, body = self._create_scan_summary("scan-bad-type", ["r0", 123])
+        self.assertEqual(st, 403, f"Expected 403 for non-string item at idx 1, got {st}: {body}")
+        st, body = self._create_scan_summary("scan-bad-len", ["r0", "x" * 201])
+        self.assertEqual(st, 403, f"Expected 403 for over-length item at idx 1, got {st}: {body}")
         bad_last = ["ok"] * 49 + ["x" * 201]
-        self.assertEqual(self._create_scan_summary("scan-bad-last", bad_last), 403)
+        st, body = self._create_scan_summary("scan-bad-last", bad_last)
+        self.assertEqual(st, 403, f"Expected 403 for over-length item at idx 49, got {st}: {body}")
 
 
 if __name__ == "__main__":

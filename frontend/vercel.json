@@ -1,0 +1,25 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "vite",
+  "installCommand": "npm install --no-audit --no-fund",
+  "buildCommand": "npm run build",
+  "outputDirectory": "dist",
+  "rewrites": [
+    {
+      "source": "/api/backend/:path*",
+      "destination": "https://brahmastra-backend-846563517201.asia-east1.run.app/api/backend/:path*"
+    },
+    {
+      "source": "/api/scan/code",
+      "destination": "https://brahmastra-backend-846563517201.asia-east1.run.app/api/scan/code"
+    },
+    {
+      "source": "/api/github/scan",
+      "destination": "https://brahmastra-backend-846563517201.asia-east1.run.app/api/github/scan"
+    },
+    {
+      "source": "/((?!api/|auth/).*)",
+      "destination": "/index.html"
+    }
+  ]
+}

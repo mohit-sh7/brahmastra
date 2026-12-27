@@ -319,12 +319,109 @@ export function GitHubConnectView({
         report?: GitHubScanReport;
         engine?: string;
         error?: string;
+        target?: string;
+        modules_run?: string[];
+        executive_summary?: {
+          total_risk_score?: number;
+          suppressed_findings?: number;
+          files_scanned?: number;
+        };
+        findings?: Array<{
+          id?: string;
+          fingerprint?: string;
+          title?: string;
+          module?: string;
+          severity?: string;
+          target?: string;
+          description?: string;
+          evidence?: string;
+          remediation?: string;
+          owasp_category?: string;
+          cwe_id?: string;
+          cvss_score?: number;
+          cvss_vector?: string;
+          llm_category?: string | null;
+          confidence?: string;
+          request_proof?: string;
+          response_proof?: string;
+        }>;
       };
-      if (!res.ok || !data.report) {
+      if (!res.ok) {
         throw new Error(data.error || "Repository scan failed.");
       }
-      setScanEngine(data.engine || null);
-      setReport(data.report);
+      if (data.report) {
+        setScanEngine(data.engine || null);
+        setReport(data.report);
+      } else if (Array.isArray(data.findings)) {
+        const mappedFindings = data.findings.map((f) => {
+          const sev = (f.severity || "low").toLowerCase();
+          const severity =
+            sev === "critical" || sev === "high" || sev === "medium" || sev === "low" ? sev : "low";
+          const conf = (f.confidence || "medium").toLowerCase();
+          const confidence =
+            conf === "confirmed" || conf === "high" || conf === "medium" || conf === "low" ? conf : "medium";
+          return {
+            id: f.id || "BM-FINDING",
+            fingerprint: f.fingerprint || `bm-${(f.id || "unknown").toLowerCase()}`,
+            title: f.title || f.id || "Finding",
+            severity,
+            cvssScore: typeof f.cvss_score === "number" ? f.cvss_score : 0,
+            cvssVector: f.cvss_vector || "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N",
+            confidence,
+            moduleId: f.module || "MOD-02",
+            moduleName: f.module || "Brahmastra Python Engine",
+            cwe: f.cwe_id || "CWE-16",
+            owasp: f.owasp_category || "A05:2021 - Security Misconfiguration",
+            llmTag: f.llm_category || undefined,
+            location: f.target || selectedRepo.full_name,
+            description: f.description || "",
+            remediation: f.remediation || "",
+            proofRequest: f.request_proof || undefined,
+            proofResponse: f.response_proof || f.evidence || undefined,
+            sourceFile: f.target || undefined,
+            baselineStatus: "new" as const,
+            evidenceSource: "static" as const,
+          };
+        });
+        const counts = { critical: 0, high: 0, medium: 0, low: 0 };
+        for (const f of mappedFindings) counts[f.severity] += 1;
+        setScanEngine("python");
+        setReport({
+          id: `py-${Date.now().toString(36)}`,
+          timestamp: Date.now(),
+          durationMs: 0,
+          target: data.target || `github:${selectedRepo.full_name}`,
+          mode: "drop",
+          activeStaging: false,
+          oobCanary: false,
+          endpointsCrawled: 0,
+          filesScanned:
+            typeof data.executive_summary?.files_scanned === "number"
+              ? data.executive_summary.files_scanned
+              : 0,
+          modulesExecuted: Array.isArray(data.modules_run) ? data.modules_run.length : 0,
+          suppressedCount: data.executive_summary?.suppressed_findings ?? 0,
+          riskScore: data.executive_summary?.total_risk_score ?? 0,
+          findings: mappedFindings,
+          fixedCount: 0,
+          newCount: mappedFindings.length,
+          openCount: mappedFindings.length,
+          fixedFindings: [],
+          ignoreRules: [],
+          summary: {
+            total: mappedFindings.length,
+            critical: counts.critical,
+            high: counts.high,
+            medium: counts.medium,
+            low: counts.low,
+            skippedSymlinks: 0,
+            skippedUnsafePaths: 0,
+            ref: selectedRepo.default_branch,
+          },
+        } as GitHubScanReport);
+      } else {
+        throw new Error(data.error || "Repository scan returned an unexpected response.");
+      }
     } catch (err) {
       setScanError(err instanceof Error ? err.message : "Repository scan failed.");
     } finally {

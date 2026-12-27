@@ -245,11 +245,14 @@ class TestApiServerSecurityFixes(unittest.TestCase):
         self.assertNotIn(', "*")', cb_body2)
         self.assertIn('"https://app.example.test"', cb_body2)
 
-    # Item 9: postMessage never uses wildcard "*"
+    # Item 9: postMessage never uses wildcard "*" and matches frontend event contract
     def test_oauth_callback_html_uses_app_origin_not_wildcard(self):
-        html_out = api_server._render_oauth_callback_html(True)
-        self.assertNotIn(', "*")', html_out)
-        self.assertIn('"https://app.example.test"', html_out)
+        html_ok = api_server._render_oauth_callback_html(True)
+        self.assertNotIn(', "*")', html_ok)
+        self.assertIn('"https://app.example.test"', html_ok)
+        self.assertIn('"OAUTH_AUTH_SUCCESS"', html_ok)
+        html_err = api_server._render_oauth_callback_html(False, "denied")
+        self.assertIn('"OAUTH_AUTH_ERROR"', html_err)
 
     # Item 9: /api/scan/code is rate limited
     def test_scan_code_rate_limit(self):

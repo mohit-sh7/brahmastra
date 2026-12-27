@@ -177,7 +177,9 @@ def _get_oauth_client(headers: Any = None) -> GitHubOAuthClient | None:
 
 def _render_oauth_callback_html(ok: bool, message: str = "", target_origin: str = "") -> str:
     safe_msg = html.escape(message)
-    payload = json.dumps({"type": "brahmastra:github_oauth", "ok": ok, "error": message or None})
+    payload = json.dumps(
+        {"type": "OAUTH_AUTH_SUCCESS"} if ok else {"type": "OAUTH_AUTH_ERROR", "error": message or None}
+    )
     resolved_origin = target_origin or _get_app_origin()
     origin_expr = json.dumps(resolved_origin) if resolved_origin else "window.location.origin"
     status_title = "GitHub Connected" if ok else "GitHub Authorization Failed"

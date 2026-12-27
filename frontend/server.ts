@@ -727,4 +727,15 @@ async function start() {
   });
 }
 
-start();
+export function resetRateLimits(): void {
+  rateBuckets.clear();
+}
+
+export { app, pinnedHeadRequest };
+
+const isMainModule =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(__filename);
+
+if (isMainModule) {
+  start();
+}

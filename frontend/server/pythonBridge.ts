@@ -67,7 +67,7 @@ function mapConfidence(raw: string | undefined): ServerFinding["confidence"] {
   return "medium";
 }
 
-function normalizePythonReport(
+export function normalizePythonReport(
   pyReport: PythonReport,
   fallbackTarget: string,
   ref: string,

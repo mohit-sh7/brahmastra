@@ -76,3 +76,5 @@ jobs:
         run: npm install --no-audit --no-fund --legacy-peer-deps
       - name: Build frontend (Vite)
         run: npm run build
+      - name: Run server & pythonBridge runtime tests
+        run: npx tsx --test tests/server_runtime.test.ts

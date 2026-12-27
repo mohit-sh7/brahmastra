@@ -53,84 +53,80 @@ service cloud.firestore {
       return !(key in data) || (data[key] is number && data[key] >= minVal && data[key] <= maxVal);
     }
 
-    function isValidStringAt(arr, idx, maxItemLen) {
-      return idx >= arr.size() || (arr[idx] is string && arr[idx].size() <= maxItemLen);
+    function isValidStringChunk0(arr, n, maxItemLen) {
+      return (0 >= n || (arr[0] is string && arr[0].size() <= maxItemLen))
+        && (1 >= n || (arr[1] is string && arr[1].size() <= maxItemLen))
+        && (2 >= n || (arr[2] is string && arr[2].size() <= maxItemLen))
+        && (3 >= n || (arr[3] is string && arr[3].size() <= maxItemLen))
+        && (4 >= n || (arr[4] is string && arr[4].size() <= maxItemLen))
+        && (5 >= n || (arr[5] is string && arr[5].size() <= maxItemLen))
+        && (6 >= n || (arr[6] is string && arr[6].size() <= maxItemLen))
+        && (7 >= n || (arr[7] is string && arr[7].size() <= maxItemLen))
+        && (8 >= n || (arr[8] is string && arr[8].size() <= maxItemLen))
+        && (9 >= n || (arr[9] is string && arr[9].size() <= maxItemLen));
     }
 
-    function isValidStringChunk0(arr, maxItemLen) {
-      return isValidStringAt(arr, 0, maxItemLen)
-        && isValidStringAt(arr, 1, maxItemLen)
-        && isValidStringAt(arr, 2, maxItemLen)
-        && isValidStringAt(arr, 3, maxItemLen)
-        && isValidStringAt(arr, 4, maxItemLen)
-        && isValidStringAt(arr, 5, maxItemLen)
-        && isValidStringAt(arr, 6, maxItemLen)
-        && isValidStringAt(arr, 7, maxItemLen)
-        && isValidStringAt(arr, 8, maxItemLen)
-        && isValidStringAt(arr, 9, maxItemLen);
+    function isValidStringChunk1(arr, n, maxItemLen) {
+      return (10 >= n || (arr[10] is string && arr[10].size() <= maxItemLen))
+        && (11 >= n || (arr[11] is string && arr[11].size() <= maxItemLen))
+        && (12 >= n || (arr[12] is string && arr[12].size() <= maxItemLen))
+        && (13 >= n || (arr[13] is string && arr[13].size() <= maxItemLen))
+        && (14 >= n || (arr[14] is string && arr[14].size() <= maxItemLen))
+        && (15 >= n || (arr[15] is string && arr[15].size() <= maxItemLen))
+        && (16 >= n || (arr[16] is string && arr[16].size() <= maxItemLen))
+        && (17 >= n || (arr[17] is string && arr[17].size() <= maxItemLen))
+        && (18 >= n || (arr[18] is string && arr[18].size() <= maxItemLen))
+        && (19 >= n || (arr[19] is string && arr[19].size() <= maxItemLen));
     }
 
-    function isValidStringChunk1(arr, maxItemLen) {
-      return isValidStringAt(arr, 10, maxItemLen)
-        && isValidStringAt(arr, 11, maxItemLen)
-        && isValidStringAt(arr, 12, maxItemLen)
-        && isValidStringAt(arr, 13, maxItemLen)
-        && isValidStringAt(arr, 14, maxItemLen)
-        && isValidStringAt(arr, 15, maxItemLen)
-        && isValidStringAt(arr, 16, maxItemLen)
-        && isValidStringAt(arr, 17, maxItemLen)
-        && isValidStringAt(arr, 18, maxItemLen)
-        && isValidStringAt(arr, 19, maxItemLen);
+    function isValidStringChunk2(arr, n, maxItemLen) {
+      return (20 >= n || (arr[20] is string && arr[20].size() <= maxItemLen))
+        && (21 >= n || (arr[21] is string && arr[21].size() <= maxItemLen))
+        && (22 >= n || (arr[22] is string && arr[22].size() <= maxItemLen))
+        && (23 >= n || (arr[23] is string && arr[23].size() <= maxItemLen))
+        && (24 >= n || (arr[24] is string && arr[24].size() <= maxItemLen))
+        && (25 >= n || (arr[25] is string && arr[25].size() <= maxItemLen))
+        && (26 >= n || (arr[26] is string && arr[26].size() <= maxItemLen))
+        && (27 >= n || (arr[27] is string && arr[27].size() <= maxItemLen))
+        && (28 >= n || (arr[28] is string && arr[28].size() <= maxItemLen))
+        && (29 >= n || (arr[29] is string && arr[29].size() <= maxItemLen));
     }
 
-    function isValidStringChunk2(arr, maxItemLen) {
-      return isValidStringAt(arr, 20, maxItemLen)
-        && isValidStringAt(arr, 21, maxItemLen)
-        && isValidStringAt(arr, 22, maxItemLen)
-        && isValidStringAt(arr, 23, maxItemLen)
-        && isValidStringAt(arr, 24, maxItemLen)
-        && isValidStringAt(arr, 25, maxItemLen)
-        && isValidStringAt(arr, 26, maxItemLen)
-        && isValidStringAt(arr, 27, maxItemLen)
-        && isValidStringAt(arr, 28, maxItemLen)
-        && isValidStringAt(arr, 29, maxItemLen);
+    function isValidStringChunk3(arr, n, maxItemLen) {
+      return (30 >= n || (arr[30] is string && arr[30].size() <= maxItemLen))
+        && (31 >= n || (arr[31] is string && arr[31].size() <= maxItemLen))
+        && (32 >= n || (arr[32] is string && arr[32].size() <= maxItemLen))
+        && (33 >= n || (arr[33] is string && arr[33].size() <= maxItemLen))
+        && (34 >= n || (arr[34] is string && arr[34].size() <= maxItemLen))
+        && (35 >= n || (arr[35] is string && arr[35].size() <= maxItemLen))
+        && (36 >= n || (arr[36] is string && arr[36].size() <= maxItemLen))
+        && (37 >= n || (arr[37] is string && arr[37].size() <= maxItemLen))
+        && (38 >= n || (arr[38] is string && arr[38].size() <= maxItemLen))
+        && (39 >= n || (arr[39] is string && arr[39].size() <= maxItemLen));
     }
 
-    function isValidStringChunk3(arr, maxItemLen) {
-      return isValidStringAt(arr, 30, maxItemLen)
-        && isValidStringAt(arr, 31, maxItemLen)
-        && isValidStringAt(arr, 32, maxItemLen)
-        && isValidStringAt(arr, 33, maxItemLen)
-        && isValidStringAt(arr, 34, maxItemLen)
-        && isValidStringAt(arr, 35, maxItemLen)
-        && isValidStringAt(arr, 36, maxItemLen)
-        && isValidStringAt(arr, 37, maxItemLen)
-        && isValidStringAt(arr, 38, maxItemLen)
-        && isValidStringAt(arr, 39, maxItemLen);
-    }
-
-    function isValidStringChunk4(arr, maxItemLen) {
-      return isValidStringAt(arr, 40, maxItemLen)
-        && isValidStringAt(arr, 41, maxItemLen)
-        && isValidStringAt(arr, 42, maxItemLen)
-        && isValidStringAt(arr, 43, maxItemLen)
-        && isValidStringAt(arr, 44, maxItemLen)
-        && isValidStringAt(arr, 45, maxItemLen)
-        && isValidStringAt(arr, 46, maxItemLen)
-        && isValidStringAt(arr, 47, maxItemLen)
-        && isValidStringAt(arr, 48, maxItemLen)
-        && isValidStringAt(arr, 49, maxItemLen);
+    function isValidStringChunk4(arr, n, maxItemLen) {
+      return (40 >= n || (arr[40] is string && arr[40].size() <= maxItemLen))
+        && (41 >= n || (arr[41] is string && arr[41].size() <= maxItemLen))
+        && (42 >= n || (arr[42] is string && arr[42].size() <= maxItemLen))
+        && (43 >= n || (arr[43] is string && arr[43].size() <= maxItemLen))
+        && (44 >= n || (arr[44] is string && arr[44].size() <= maxItemLen))
+        && (45 >= n || (arr[45] is string && arr[45].size() <= maxItemLen))
+        && (46 >= n || (arr[46] is string && arr[46].size() <= maxItemLen))
+        && (47 >= n || (arr[47] is string && arr[47].size() <= maxItemLen))
+        && (48 >= n || (arr[48] is string && arr[48].size() <= maxItemLen))
+        && (49 >= n || (arr[49] is string && arr[49].size() <= maxItemLen));
     }
 
     function isValidBoundedStringList(arr, maxItems, maxItemLen) {
       return arr is list
         && maxItems <= 50
         && arr.size() <= maxItems
-        && isValidStringChunk0(arr, maxItemLen)
-        && isValidStringChunk1(arr, maxItemLen)
-        && isValidStringChunk2(arr, maxItemLen)
-        && isValidStringChunk3(arr, maxItemLen)
-        && isValidStringChunk4(arr, maxItemLen);
+        && isValidStringChunk0(arr, arr.size(), maxItemLen)
+        && isValidStringChunk1(arr, arr.size(), maxItemLen)
+        && isValidStringChunk2(arr, arr.size(), maxItemLen)
+        && isValidStringChunk3(arr, arr.size(), maxItemLen)
+        && isValidStringChunk4(arr, arr.size(), maxItemLen);
     }
 
     // -------------------------------------------------------------------------

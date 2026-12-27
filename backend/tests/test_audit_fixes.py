@@ -435,7 +435,7 @@ class TestFirestoreRulesStaticGuard(unittest.TestCase):
         for chunk_idx in range(5):
             self.assertIn(f"isValidStringChunk{chunk_idx}", body)
         for item_idx in (0, 1, 10, 20, 30, 40, 49):
-            self.assertIn(f"isValidStringAt(arr, {item_idx}, maxItemLen)", rules)
+            self.assertIn(f"arr[{item_idx}] is string && arr[{item_idx}].size() <= maxItemLen", rules)
 
 
 if __name__ == "__main__":
